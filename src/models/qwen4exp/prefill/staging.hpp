@@ -61,7 +61,8 @@ struct Stager {
     std::vector<std::thread> threads;
     int device = -1;
 
-    bool init(size_t blob_bytes, int nthreads) {
+    bool init(size_t blob_bytes, int nthreads, int ring = 32) {
+        kRing = std::max(1, ring);
         cudaGetDevice(&device);
         buf.assign((size_t) kRing, nullptr);
         pinned.assign((size_t) kRing, 0);

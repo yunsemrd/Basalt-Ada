@@ -9,6 +9,8 @@
 #include "basalt/core/diag.hpp"
 #include "basalt/models/qwen4exp/kernels/tp_allreduce.hpp"
 #include "basalt/models/qwen4exp/kernels/loop_adapter.hpp"
+#include "basalt/core/host_plan.hpp"
+#include "basalt/platform/memory.hpp"
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -19,6 +21,42 @@ using namespace detail;
 
 bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err) {
     err.clear();
+    // Declared before Run so it destroys last (after FailDrain syncs streams and Run joins ple_next).
+    struct LowRamCleanup {
+        Prefill& owner;
+        ~LowRamCleanup() noexcept {
+            if (!owner.low_ram_ || !owner.impl_) return;
+            Impl& m = *owner.impl_;
+            const core::OnDevice od(m.device);
+            bool freed = false;
+            if (m.cpu_rows != nullptr) {
+                if (m.cpu_s != nullptr) (void) cudaStreamSynchronize(m.cpu_s);
+                if (m.cs != nullptr) (void) cudaStreamSynchronize(m.cs);
+                cudaFreeHost(m.cpu_rows);
+                m.cpu_rows = nullptr;
+                m.cpu_rows_n = 0;
+                freed = true;
+            }
+            for (int b = 0; b < 2; ++b) {
+                if (m.ple_emb_host[b] != nullptr) {
+                    if (m.copy != nullptr) (void) cudaStreamSynchronize(m.copy);
+                    if (m.cs != nullptr) (void) cudaStreamSynchronize(m.cs);
+                    if (m.ple_pageable[b].empty()) {
+                        cudaFreeHost(m.ple_emb_host[b]);
+                    } else {
+                        m.ple_pageable[b].clear();
+                        m.ple_pageable[b].shrink_to_fit();
+                    }
+                    m.ple_emb_host[b] = nullptr;
+                    freed = true;
+                }
+            }
+            if (freed) {
+                basalt::platform::release_free_heap();
+                basalt::platform::trim_working_set();
+            }
+        }
+    } low_ram_cleanup{*this};
     Run run(*this, tokens, n, pos0, err);
     bool ok = false;
     // Early return or exception skips Run::finish(); Chunk has already unwound and joined the
@@ -68,6 +106,17 @@ bool Prefill::Run::execute() {
     s.idx_dim = g.idx_key_dim;
     s.idx_top_k = g.idx_top_k; s.idx_block = g.idx_block; s.n_rot = g.n_rot;
     owner.rows_in_place_ = false;
+    if (ple_on) {
+        const size_t ple_elems = (size_t) std::min<int64_t>(m.T, n) * (size_t) N;
+        for (int b = 0; b < 2; ++b) {
+            if (!m.ple_emb_host[b] &&
+                core::host_alloc((void**) &m.ple_emb_host[b], ple_elems * sizeof(float), cudaHostAllocDefault) != cudaSuccess) {
+                cudaGetLastError();
+                m.ple_pageable[b].resize(ple_elems);
+                m.ple_emb_host[b] = m.ple_pageable[b].data();
+            }
+        }
+    }
     if (m.tp_sync != nullptr && basalt::kernels::tp_sync_timed_out(*m.tp_sync)) {
         err = "tensor mode: prefill link is aborted and must be recovered before reuse";
         return false;

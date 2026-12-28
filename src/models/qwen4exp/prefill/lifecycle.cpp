@@ -133,7 +133,7 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
         m.stager = std::make_unique<Stager>();
         const int hw = (int) std::thread::hardware_concurrency();
         const int threads = std::max(2, std::min(4, hw / 4));
-        if (!m.stager->init((size_t) MAXBLOB(), threads)) ok = false;
+        if (!m.stager->init((size_t) MAXBLOB(), threads, low_ram_ ? 8 : 32)) ok = false;
     }
     m.steps_host.resize(T * basalt::kernels::kStepCount);
     m.ids_host.resize(T * K); m.slot_host.resize(T * K); m.src_host.resize(T * K); m.cnt.resize(m.g->n_expert); m.off.resize(m.g->n_expert + 1);
@@ -156,9 +156,10 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
             }
         }
     }
-    // the PLE rows' host buffers, for a stage that runs layer 1
-    for (int b = 0; stage_lb_ <= 1 && 1 < stage_le_ && b < 2; ++b) {
-        if (!m.ple_emb_host[b] &&
+    // the PLE rows' host buffers, only when the model actually has a PLE table and this stage runs layer 1
+    const bool has_ple = ss.ple.table != nullptr;
+    for (int b = 0; has_ple && stage_lb_ <= 1 && 1 < stage_le_ && b < 2; ++b) {
+        if (!low_ram_ && !m.ple_emb_host[b] &&
             core::host_alloc((void**) &m.ple_emb_host[b], (size_t) T * N * 4, cudaHostAllocDefault) != cudaSuccess) {
             cudaGetLastError();
             m.ple_pageable[b].resize(T * N);          // pageable: the upload is staged before it returns

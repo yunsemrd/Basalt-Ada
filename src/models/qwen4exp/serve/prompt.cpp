@@ -31,6 +31,7 @@ int Engine::init_prompt_paths() {   // 0: ready; 1: failed (err set); 2: failed 
     for (size_t i = 0; i < stages.size(); ++i) {
         GpuStage& st = *stages[i];
         st.sp.set_stage(st.lb, i + 1 < stages.size() ? st.le : -1, i + 1 < stages.size() ? &stages[i + 1]->sp : nullptr);
+        st.sp.set_low_ram(o.low_ram);
         const basalt::core::OnDevice on(st.dev);
         void* sb = nullptr;              // this stage's own loan, out of its own cache
         uint64_t sbb = 0;
@@ -48,6 +49,7 @@ int Engine::init_prompt_paths() {   // 0: ready; 1: failed (err set); 2: failed 
     if (tp.active) {
         const basalt::core::OnDevice on_tp(tp.dev);
         tp.sp.set_tp(&tp.pf_sync[1]);
+        tp.sp.set_low_ram(o.low_ram);
         if (!tp.sp.init(tp.wt, g, tp.ss, srcp, &tp.cache, tp.host_res.data(), o.prefill_chunk, (void*) tp.stream,
                         err, nullptr, 0)) {
             err = "TP=2 rank 1 prompt path: " + err;
@@ -58,6 +60,7 @@ int Engine::init_prompt_paths() {   // 0: ready; 1: failed (err set); 2: failed 
     if (multi_gpu) sp.set_stage(0, split_at[0], &stages[0]->sp);
     if (!multi_gpu && !tp.active && o.batch <= 0 && !o.no_pool) { sp.set_cpu_pool(&pool); sp.set_cpu_share(o.prefill_cpu_share); }   // the pool is idle while a prompt is read
     sp.set_link_gbps(main_link_gbps);
+    sp.set_low_ram(o.low_ram);
     if (!sp.init(wt, g, ss, srcp, &xcache, host_res.data(), o.prefill_chunk, main_cs, err, borrow, borrow_bytes))
         return err.find("do not fit") != std::string::npos ? 2 : 1;
     return 0;
@@ -408,6 +411,7 @@ int Engine::init_prompt() {
             st.res.assign((size_t) (g.n_layers * g.n_expert), basalt::core::kNotResident);
             st.sp.set_stage(st.lo, -1, nullptr);
             st.sp.set_link_gbps(st.link_gbps);
+            st.sp.set_low_ram(o.low_ram);
             ok = st.sp.init(st.wt, g, st.ss, srcp, &st.tier->cache(), st.res.data(), split_chunk_max,
                             (void*) st.stream, err, b_at, (uint64_t) (s_at - b_at));
         }

@@ -10,13 +10,18 @@
 #include "basalt/models/qwen4exp/kernels/i8p_head.hpp"
 #include "basalt/models/qwen4exp/kernels/q80_vhead.hpp"
 #include "basalt/models/qwen4exp/kernels/dense_tc.hpp"
+#include "basalt/platform/file.hpp"
 #include "basalt/platform/memory.hpp"
 
 #include <cuda_runtime.h>
+#include <algorithm>
+#include <cerrno>
 #include <climits>
 #include <cstdio>
 #include <cstring>
 #include <exception>
+#include <mutex>
+#include <unordered_map>
 #include "basalt/log.hpp"
 
 namespace basalt::core {
@@ -244,17 +249,181 @@ bool NativeHead::run(const float* mixed, float* logits, void* stream, std::strin
 
 namespace {
 const NativeEmbed* g_embed = nullptr;
+
+struct EmbedGatherCall {
+    const NativeEmbed* self = nullptr;
+    int32_t count = 0;
+    bool use_hot = false;
+};
 }
+
+struct NativeEmbed::DiskState {
+    static constexpr size_t kAlign = 4096;
+    static constexpr int64_t kMaxStaged = 256;
+    static constexpr size_t kCacheBudgetBytes = 4ull << 20;
+
+    std::string path;
+    int unbuf_fd = -1;
+    int buf_fd = -1;
+    uint64_t base_off = 0;
+    uint64_t file_size = 0;
+    size_t row_bytes = 0;
+    int64_t n_vocab = 0;
+
+    uint8_t* io_buf = nullptr;
+    size_t io_buf_bytes = 0;
+
+    int32_t* h_tok = nullptr;
+    uint8_t* h_rows = nullptr;
+    void* d_rows_mapped = nullptr;
+    uint8_t* d_rows_dev = nullptr;
+    uint8_t* h_one = nullptr;
+    void* d_one_mapped = nullptr;
+
+    struct LruEntry {
+        int32_t tok = -1;
+        int32_t prev = -1;
+        int32_t next = -1;
+    };
+    std::vector<LruEntry> entries;
+    std::vector<uint8_t> cache_data;
+    std::unordered_map<int32_t, int32_t> index;
+    int32_t head = -1;
+    int32_t tail = -1;
+    size_t used = 0;
+
+    EmbedGatherCall calls_hot[kMaxStaged + 1];
+    EmbedGatherCall calls_all[kMaxStaged + 1];
+    std::mutex mu;
+
+    ~DiskState() {
+        if (d_rows_dev) cudaFree(d_rows_dev);
+        if (h_one) cudaFreeHost(h_one);
+        if (h_rows) cudaFreeHost(h_rows);
+        if (h_tok) cudaFreeHost(h_tok);
+        if (io_buf) basalt::platform::free_aligned(io_buf);
+        if (unbuf_fd >= 0) basalt::platform::close_fd(unbuf_fd);
+        if (buf_fd >= 0) basalt::platform::close_fd(buf_fd);
+    }
+
+    void detach(int32_t s) {
+        LruEntry& e = entries[(size_t) s];
+        if (e.prev >= 0) entries[(size_t) e.prev].next = e.next;
+        else head = e.next;
+        if (e.next >= 0) entries[(size_t) e.next].prev = e.prev;
+        else tail = e.prev;
+        e.prev = e.next = -1;
+    }
+
+    void push_head(int32_t s) {
+        LruEntry& e = entries[(size_t) s];
+        e.prev = -1;
+        e.next = head;
+        if (head >= 0) entries[(size_t) head].prev = s;
+        else tail = s;
+        head = s;
+    }
+
+    void read_row_locked(int32_t tok, uint8_t* dst) {
+        if (tok < 0 || tok >= n_vocab) {
+            std::memset(dst, 0, row_bytes);
+            return;
+        }
+        const auto it = index.find(tok);
+        if (it != index.end()) {
+            const int32_t slot = it->second;
+            if (slot != head) {
+                detach(slot);
+                push_head(slot);
+            }
+            std::memcpy(dst, cache_data.data() + (size_t) slot * row_bytes, row_bytes);
+            return;
+        }
+        const uint64_t abs_off = base_off + (uint64_t) tok * (uint64_t) row_bytes;
+        bool ok = false;
+        if (unbuf_fd >= 0 && io_buf != nullptr) {
+            const uint64_t aligned_off = abs_off & ~(uint64_t) (kAlign - 1);
+            const size_t lead = (size_t) (abs_off - aligned_off);
+            const size_t need = lead + row_bytes;
+            const size_t req = ((need + kAlign - 1) / kAlign) * kAlign;
+            if (req <= io_buf_bytes) {
+                size_t got = 0;
+                while (got < need) {
+                    const int64_t r = basalt::platform::pread(unbuf_fd, io_buf + got, req - got, aligned_off + got);
+                    if (r < 0 && errno == EINTR) continue;
+                    if (r <= 0) break;
+                    got += (size_t) r;
+                }
+                if (got >= need) {
+                    std::memcpy(dst, io_buf + lead, row_bytes);
+                    ok = true;
+                }
+            }
+        }
+        if (!ok) {
+            if (buf_fd < 0) buf_fd = basalt::platform::open_fd_utf8(path);
+            if (buf_fd >= 0) ok = basalt::platform::pread_all(buf_fd, dst, row_bytes, abs_off);
+        }
+        if (!ok) {
+            std::memset(dst, 0, row_bytes);
+            return;
+        }
+        if (!entries.empty()) {
+            int32_t slot = -1;
+            if (used < entries.size()) {
+                slot = (int32_t) used++;
+                push_head(slot);
+            } else {
+                slot = tail;
+                index.erase(entries[(size_t) slot].tok);
+                if (slot != head) {
+                    detach(slot);
+                    push_head(slot);
+                }
+            }
+            entries[(size_t) slot].tok = tok;
+            index[tok] = slot;
+            std::memcpy(cache_data.data() + (size_t) slot * row_bytes, dst, row_bytes);
+        }
+    }
+};
+
+namespace {
+void CUDART_CB disk_gather_host_fn(void* user) {
+    NativeEmbed::disk_gather_cb(user);
+}
+}
+
 void set_native_embed(const NativeEmbed* e) { g_embed = e; }
 const NativeEmbed* native_embed() { return g_embed; }
 
 NativeEmbed::~NativeEmbed() {
+    disk_.reset();
     if (hot_) cudaFree(hot_);
     if (host_) cudaFreeHost(host_);
     else if (dev_) cudaFree(const_cast<void*>(dev_));   // the VRAM fallback below
 }
 
-bool NativeEmbed::load(const std::vector<std::string>& shards, int64_t n_embd, int64_t n_vocab, LoadPlan& reads, std::string& err) {
+uint64_t NativeEmbed::cache_bytes() const {
+    return disk_ ? (uint64_t) disk_->cache_data.size() : 0;
+}
+
+void NativeEmbed::disk_gather_cb(void* user) {
+    const auto* call = static_cast<const EmbedGatherCall*>(user);
+    const NativeEmbed* self = call->self;
+    DiskState& ds = *self->disk_;
+    std::lock_guard<std::mutex> lk(ds.mu);
+    const int32_t n = call->count;
+    const bool use_hot = call->use_hot && self->n_hot_ > 0;
+    for (int32_t i = 0; i < n; ++i) {
+        const int32_t tok = ds.h_tok[i];
+        if (use_hot && tok >= 0 && tok < self->n_hot_) continue;
+        ds.read_row_locked(tok, ds.h_rows + (size_t) i * ds.row_bytes);
+    }
+}
+
+bool NativeEmbed::load(const std::vector<std::string>& shards, int64_t n_embd, int64_t n_vocab, LoadPlan& reads,
+                       std::string& err, bool low_ram) {
     try {
         const basalt::GgufModel model(shards);
         err = basalt::model::check_architecture(model.meta());
@@ -276,6 +445,72 @@ bool NativeEmbed::load(const std::vector<std::string>& shards, int64_t n_embd, i
                   " B (" + gguf.path() + ")";
             bytes_ = 0;
             return false;
+        }
+        if (low_ram) {
+            auto ds = std::make_unique<DiskState>();
+            ds->path = gguf.path();
+            ds->base_off = gguf.data_start() + t->offset;
+            ds->file_size = gguf.file_size();
+            ds->row_bytes = row_;
+            ds->n_vocab = n_vocab;
+            ds->unbuf_fd = basalt::platform::open_unbuffered(ds->path);
+            if (ds->unbuf_fd < 0) {
+                ds->buf_fd = basalt::platform::open_fd_utf8(ds->path);
+                if (ds->buf_fd < 0) {
+                    err = "native embedding (--low-ram): cannot open " + ds->path;
+                    return false;
+                }
+            }
+            ds->io_buf_bytes = ((row_ + 2 * DiskState::kAlign - 1) / DiskState::kAlign) * DiskState::kAlign;
+            ds->io_buf = static_cast<uint8_t*>(basalt::platform::alloc_aligned(ds->io_buf_bytes, DiskState::kAlign));
+            if (ds->io_buf == nullptr) {
+                err = "native embedding (--low-ram): aligned I/O buffer allocation failed";
+                return false;
+            }
+            const unsigned pin_flags = cudaHostAllocMapped | cudaHostAllocPortable;
+            if (cudaHostAlloc((void**) &ds->h_tok, (size_t) DiskState::kMaxStaged * sizeof(int32_t), pin_flags) != cudaSuccess ||
+                cudaHostAlloc((void**) &ds->h_rows, (size_t) DiskState::kMaxStaged * row_, pin_flags) != cudaSuccess ||
+                cudaHostGetDevicePointer(&ds->d_rows_mapped, ds->h_rows, 0) != cudaSuccess ||
+                cudaHostAlloc((void**) &ds->h_one, row_, pin_flags) != cudaSuccess ||
+                cudaHostGetDevicePointer(&ds->d_one_mapped, ds->h_one, 0) != cudaSuccess) {
+                cudaGetLastError();
+                err = "native embedding (--low-ram): cannot allocate small pinned staging buffers";
+                return false;
+            }
+            const int64_t n_hot = kHotRows < n_vocab ? kHotRows : n_vocab;
+            if (cudaMalloc(&hot_, (size_t) n_hot * row_) == cudaSuccess) {
+                n_hot_ = n_hot;
+                cudaGetDevice(&hot_device_);
+                LoadItem hot;
+                hot.file = reads.file(gguf.path());
+                hot.off = ds->base_off;
+                hot.bytes = (uint64_t) n_hot * row_;
+                hot.dev = hot_;
+                hot.device = hot_device_;
+                reads.add(hot);
+                if (cudaMalloc((void**) &ds->d_rows_dev, (size_t) DiskState::kMaxStaged * row_) != cudaSuccess) {
+                    ds->d_rows_dev = nullptr;
+                    cudaGetLastError();
+                }
+            } else {
+                if (hot_) cudaFree(hot_);
+                hot_ = nullptr;
+                cudaGetLastError();
+            }
+            const size_t slots = std::clamp<size_t>(DiskState::kCacheBudgetBytes / std::max<size_t>(row_, 1), 256, 2048);
+            ds->entries.resize(slots);
+            ds->cache_data.resize(slots * row_);
+            ds->index.reserve(slots * 2);
+            for (int32_t k = 0; k <= DiskState::kMaxStaged; ++k) {
+                ds->calls_hot[k] = EmbedGatherCall{this, k, true};
+                ds->calls_all[k] = EmbedGatherCall{this, k, false};
+            }
+            low_ram_ = true;
+            disk_ = std::move(ds);
+            type_ = (int) t->type;
+            n_embd_ = n_embd;
+            n_vocab_ = n_vocab;
+            return true;
         }
         LoadItem it;   // the table, read in the caller's pass
         it.file = reads.file(gguf.path());
@@ -337,9 +572,30 @@ bool NativeEmbed::load(const std::vector<std::string>& shards, int64_t n_embd, i
 }
 
 void NativeEmbed::gather_dev(const int32_t* tokens, int64_t n_tok, float* out, void* stream) const {
+    if (n_tok <= 0) return;
     int dev = 0;
     cudaGetDevice(&dev);
     const bool hot = dev == hot_device_;
+    if (low_ram_) {
+        cudaStream_t s = static_cast<cudaStream_t>(stream);
+        DiskState& ds = *disk_;
+        for (int64_t off = 0; off < n_tok; off += DiskState::kMaxStaged) {
+            const int64_t k = std::min<int64_t>(DiskState::kMaxStaged, n_tok - off);
+            cudaMemcpyAsync(ds.h_tok, tokens + off, (size_t) k * sizeof(int32_t), cudaMemcpyDeviceToHost, s);
+            const EmbedGatherCall& call = hot ? ds.calls_hot[k] : ds.calls_all[k];
+            cudaLaunchHostFunc(s, disk_gather_host_fn, const_cast<EmbedGatherCall*>(&call));
+            if (hot && ds.d_rows_dev != nullptr) {
+                cudaMemcpyAsync(ds.d_rows_dev, ds.h_rows, (size_t) k * row_, cudaMemcpyHostToDevice, s);
+                basalt::kernels::iq_embed_rows_staged(type_, ds.d_rows_dev, row_, tokens + off, k, n_embd_,
+                                                      out + off * n_embd_, stream, hot_, n_hot_);
+            } else {
+                basalt::kernels::iq_embed_rows_staged(type_, ds.d_rows_mapped, row_, tokens + off, k, n_embd_,
+                                                      out + off * n_embd_, stream, hot ? hot_ : nullptr,
+                                                      hot ? n_hot_ : 0);
+            }
+        }
+        return;
+    }
     basalt::kernels::iq_embed_rows(type_, dev_, row_, tokens, n_tok, n_embd_, out, stream, hot ? hot_ : nullptr,
                                    hot ? n_hot_ : 0);
 }
@@ -347,6 +603,21 @@ void NativeEmbed::gather_dev(const int32_t* tokens, int64_t n_tok, float* out, v
 void NativeEmbed::gather_one(int64_t token, float* out, void* stream) const {
     int dev = 0;
     cudaGetDevice(&dev);
+    if (low_ram_) {
+        if (token >= 0 && token < n_hot_ && dev == hot_device_ && hot_ != nullptr) {
+            basalt::kernels::iq_dequant_f32(type_, (const uint8_t*) hot_ + (size_t) token * row_, n_embd_, out, stream);
+            return;
+        }
+        cudaStream_t s = static_cast<cudaStream_t>(stream);
+        cudaStreamSynchronize(s);
+        DiskState& ds = *disk_;
+        {
+            std::lock_guard<std::mutex> lk(ds.mu);
+            ds.read_row_locked((int32_t) token, ds.h_one);
+        }
+        basalt::kernels::iq_dequant_f32(type_, ds.d_one_mapped, n_embd_, out, stream);
+        return;
+    }
     const uint8_t* table = (const uint8_t*) (token < n_hot_ && dev == hot_device_ ? hot_ : dev_);
     basalt::kernels::iq_dequant_f32(type_, table + (size_t) token * row_, n_embd_, out, stream);
 }

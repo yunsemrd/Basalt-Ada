@@ -74,16 +74,26 @@ int model(Context& context) {
             return 2;
         }
         const auto embed_t0 = std::chrono::steady_clock::now();
-        if (!native_embed.load(o.native_shards, g.n_embd, 248320, reads, err)) {
+        if (!native_embed.load(o.native_shards, g.n_embd, 248320, reads, err, o.low_ram)) {
             return fatal_start_error(err);
         }
         basalt::core::set_native_embed(&native_embed);
-        basalt::log::info("basalt generate", "%s %s (largest blob %.2f MB), token embedding "
-                             "%s in mapped host memory (%.0f MiB, %.1f s), its first %lld rows in VRAM (%.1f MiB)",
-                     o.model.c_str(), g.dense() ? "dense, no experts" : "experts", (double) basalt::kernels::cpu::expert_layout().max_blob / 1e6,
-                     basalt::ggml_type_name((uint32_t) native_embed.type()), (double) native_embed.bytes() / 1048576.0,
-                     std::chrono::duration<double>(std::chrono::steady_clock::now() - embed_t0).count(),
-                     (long long) native_embed.hot_rows(), (double) native_embed.hot_bytes() / 1048576.0);
+        if (native_embed.low_ram()) {
+            basalt::log::info("basalt generate", "%s %s (largest blob %.2f MB), token embedding "
+                                 "%s on-demand from disk (%.0f MiB file, %.1f MiB LRU, %.1f s), its first %lld rows in VRAM (%.1f MiB)",
+                         o.model.c_str(), g.dense() ? "dense, no experts" : "experts", (double) basalt::kernels::cpu::expert_layout().max_blob / 1e6,
+                         basalt::ggml_type_name((uint32_t) native_embed.type()), (double) native_embed.bytes() / 1048576.0,
+                         (double) native_embed.cache_bytes() / 1048576.0,
+                         std::chrono::duration<double>(std::chrono::steady_clock::now() - embed_t0).count(),
+                         (long long) native_embed.hot_rows(), (double) native_embed.hot_bytes() / 1048576.0);
+        } else {
+            basalt::log::info("basalt generate", "%s %s (largest blob %.2f MB), token embedding "
+                                 "%s in mapped host memory (%.0f MiB, %.1f s), its first %lld rows in VRAM (%.1f MiB)",
+                         o.model.c_str(), g.dense() ? "dense, no experts" : "experts", (double) basalt::kernels::cpu::expert_layout().max_blob / 1e6,
+                         basalt::ggml_type_name((uint32_t) native_embed.type()), (double) native_embed.bytes() / 1048576.0,
+                         std::chrono::duration<double>(std::chrono::steady_clock::now() - embed_t0).count(),
+                         (long long) native_embed.hot_rows(), (double) native_embed.hot_bytes() / 1048576.0);
+        }
     }
     // Tensors served from the source tensors are not also loaded into the weight arena.
     std::set<std::string> skip;

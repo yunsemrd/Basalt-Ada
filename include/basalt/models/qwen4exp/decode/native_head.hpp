@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -93,7 +94,10 @@ public:
     NativeEmbed(const NativeEmbed&) = delete;
     NativeEmbed& operator=(const NativeEmbed&) = delete;
     /// The table in pinned host memory (or VRAM) and its hot rows' copy, read in the caller's pass (`reads`).
-    bool load(const std::vector<std::string>& shards, int64_t n_embd, int64_t n_vocab, LoadPlan& reads, std::string& err);
+    /// When `low_ram` is true, only the hot rows are uploaded to VRAM and cold rows are read on demand from disk
+    /// (unbuffered) through a small pageable LRU cache, avoiding pinning the full table in host RAM.
+    bool load(const std::vector<std::string>& shards, int64_t n_embd, int64_t n_vocab, LoadPlan& reads, std::string& err,
+              bool low_ram = false);
     /// Rows for device token ids.
     void gather_dev(const int32_t* tokens, int64_t n_tok, float* out, void* stream) const;
     /// One row for a host token id.
@@ -103,9 +107,13 @@ public:
     /// Rows with a VRAM copy (0: none), and its bytes.
     int64_t hot_rows() const { return n_hot_; }
     uint64_t hot_bytes() const { return (uint64_t) n_hot_ * row_; }
+    bool low_ram() const { return low_ram_; }
+    uint64_t cache_bytes() const;
     static constexpr int64_t kHotRows = 8192;
 
 private:
+    struct DiskState;
+    static void disk_gather_cb(void* user);
     void* host_ = nullptr;
     const void* dev_ = nullptr;
     void* hot_ = nullptr;
@@ -115,6 +123,8 @@ private:
     size_t row_ = 0;
     int64_t n_embd_ = 0, n_vocab_ = 0;
     int type_ = -1;
+    bool low_ram_ = false;
+    mutable std::unique_ptr<DiskState> disk_;
 };
 void set_native_embed(const NativeEmbed* e);
 const NativeEmbed* native_embed();
