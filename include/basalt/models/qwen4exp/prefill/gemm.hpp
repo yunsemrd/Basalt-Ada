@@ -27,6 +27,11 @@ public:
     Gemm(const Gemm&) = delete;
     Gemm& operator=(const Gemm&) = delete;
 
+    /// Opt-in --no-cublas mode: never create cuBLAS/cuBLASLt handles or call cuBLAS; route all BF16/FP16 GEMMs to
+    /// custom sm_89 CUDA kernels.
+    static void set_no_cublas(bool on);
+    static bool no_cublas();
+
     /// Creates the current device's cuBLAS handle ahead of the first `init_external` there, which then takes it. A
     /// server calls this before sizing the expert cache so the handle's device memory is already out of the free
     /// figure the cache is sized from.

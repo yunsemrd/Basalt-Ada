@@ -107,19 +107,23 @@ __global__ void __launch_bounds__(128) thin_kernel(const uint16_t* __restrict__ 
     uint16_t* Bs = th_smem + TH_ST * TH_BM * TH_BK;
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int64_t t0 = (int64_t) blockIdx.y * TH_BM;
-    const int n0 = ((int) blockIdx.x - sg.tile0[seg]) * TH_BN, KT = K / TH_BK;
+    const int n0 = ((int) blockIdx.x - sg.tile0[seg]) * TH_BN, KT = (K + TH_BK - 1) / TH_BK;
     auto load = [&](int st, int kt) {
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
             const int id = tid + i * 128, row = id >> 3, ch = id & 7;
-            const bool ok = t0 + row < T;
-            th_cp16(As + st * TH_BM * TH_BK + th_at(row, ch), X + (ok ? (t0 + row) * K : 0) + kt * TH_BK + ch * 8, ok);
+            const int k_col = kt * TH_BK + ch * 8;
+            const bool ok = (t0 + row < T) && (k_col < K);
+            const uint16_t* gptr = ok ? (X + (t0 + row) * K + k_col) : X;
+            th_cp16(As + st * TH_BM * TH_BK + th_at(row, ch), gptr, ok);
         }
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
             const int id = tid + i * 128, row = id >> 3, ch = id & 7;
-            const bool ok = n0 + row < N;
-            th_cp16(Bs + st * TH_BN * TH_BK + th_at(row, ch), W + (ok ? (int64_t) (n0 + row) * K : 0) + kt * TH_BK + ch * 8, ok);
+            const int k_col = kt * TH_BK + ch * 8;
+            const bool ok = (n0 + row < N) && (k_col < K);
+            const uint16_t* gptr = ok ? (W + (int64_t) (n0 + row) * K + k_col) : W;
+            th_cp16(Bs + st * TH_BN * TH_BK + th_at(row, ch), gptr, ok);
         }
         asm volatile("cp.async.commit_group;\n" ::);
     };
@@ -167,10 +171,82 @@ __global__ void __launch_bounds__(128) thin_kernel(const uint16_t* __restrict__ 
                     const int n = n0 + wn * 32 + nt * 8 + 2 * q + e;
                     if (n >= N) continue;
                     float* y = Y + t * ldy + n;
-                    *y = beta != 0.0f ? *y + acc[mt][nt][rh * 2 + e] : acc[mt][nt][rh * 2 + e];
+                    const float v = acc[mt][nt][rh * 2 + e];
+                    if (beta == 0.0f) *y = v;
+                    else if (beta == 1.0f) *y = *y + v;
+                    else *y = beta * (*y) + v;
                 }
         }
 }
+template <bool F16>
+__global__ void __launch_bounds__(256) general_gemm16_kernel(const uint16_t* __restrict__ X,
+                                                             const uint16_t* __restrict__ W,
+                                                             float* __restrict__ Y, int64_t T, int64_t N, int64_t K,
+                                                             int64_t ldy, float beta) {
+    __shared__ float As[64][17];
+    __shared__ float Bs[64][17];
+    const int tx = threadIdx.x, ty = threadIdx.y;
+    const int64_t m0 = (int64_t) blockIdx.y * 64;
+    const int64_t n0 = (int64_t) blockIdx.x * 64;
+    auto to_f32 = [](uint16_t bits) -> float {
+        if constexpr (F16) return __half2float(__ushort_as_half(bits));
+        else return __uint_as_float((uint32_t) bits << 16);
+    };
+    float acc[4][4] = {};
+    for (int64_t k0 = 0; k0 < K; k0 += 16) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int r = ty + i * 16;
+            const int64_t mr = m0 + r;
+            const int64_t nr = n0 + r;
+            const int64_t kc = k0 + tx;
+            As[r][tx] = (mr < T && kc < K) ? to_f32(X[mr * K + kc]) : 0.0f;
+            Bs[r][tx] = (nr < N && kc < K) ? to_f32(W[nr * K + kc]) : 0.0f;
+        }
+        __syncthreads();
+#pragma unroll
+        for (int kk = 0; kk < 16; ++kk) {
+            float a[4], b[4];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) a[i] = As[ty * 4 + i][kk];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) b[j] = Bs[tx * 4 + j][kk];
+#pragma unroll
+            for (int i = 0; i < 4; ++i)
+#pragma unroll
+                for (int j = 0; j < 4; ++j) acc[i][j] = fmaf(a[i], b[j], acc[i][j]);
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int64_t m = m0 + ty * 4 + i;
+        if (m >= T) continue;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int64_t n = n0 + tx * 4 + j;
+            if (n >= N) continue;
+            float* y = Y + m * ldy + n;
+            const float v = acc[i][j];
+            if (beta == 0.0f) *y = v;
+            else if (beta == 1.0f) *y = *y + v;
+            else *y = beta * (*y) + v;
+        }
+    }
+}
+void general_gemm16(bool f16, const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K,
+                    int64_t ldy, float beta, cudaStream_t s) {
+    const dim3 grid((unsigned) ((N + 63) / 64), (unsigned) ((T + 63) / 64));
+    const dim3 block(16, 16);
+    if (f16) general_gemm16_kernel<true><<<grid, block, 0, s>>>(X, W, Y, T, N, K, ldy, beta);
+    else general_gemm16_kernel<false><<<grid, block, 0, s>>>(X, W, Y, T, N, K, ldy, beta);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        basalt::log::error("basalt", "prefill gemm: general16 product: %s", cudaGetErrorString(e));
+        std::exit(1);
+    }
+}
+std::atomic<bool> g_no_cublas{false};
 constexpr int64_t kThinMaxN = 256;
 // the thin kernel's operands: K a whole number of steps, 16-byte aligned rows
 bool thin_fits(const uint16_t* X, const uint16_t* W, int64_t N, int64_t K, float beta) {
@@ -346,7 +422,19 @@ detail::PleWarmGate& ple_warm_gate() {
 
 }  // namespace
 
+void Gemm::set_no_cublas(bool on) { g_no_cublas.store(on, std::memory_order_relaxed); }
+bool Gemm::no_cublas() { return g_no_cublas.load(std::memory_order_relaxed); }
+
 bool Gemm::prepare_handle(std::string& err) {
+    if (g_no_cublas.load(std::memory_order_relaxed)) {
+        warm_prompt_kernels();
+        f16::warm();
+        cudaFuncAttributes fa;
+        (void) cudaFuncGetAttributes(&fa, thin_kernel<false>);
+        (void) cudaFuncGetAttributes(&fa, thin_kernel<true>);
+        (void) cudaGetLastError();
+        return true;
+    }
     int dev = 0;
     cudaGetDevice(&dev);
     if (dev < 0 || dev >= 16 || g_prepared[dev] != nullptr) return true;
@@ -414,6 +502,7 @@ bool Gemm::prepare_handle(std::string& err) {
 }
 
 void Gemm::warm_ple_products(int64_t rows) {
+    if (g_no_cublas.load(std::memory_order_relaxed)) return;
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) {
         (void) cudaGetLastError();
@@ -476,10 +565,21 @@ Gemm::~Gemm() {
 
 bool Gemm::init_external(void* stream, uint16_t* scratch, int64_t scratch_elems, void* workspace, size_t ws_bytes,
                          std::string& err) {
-    cublasHandle_t h = nullptr;
     int dev = 0;
     cudaGetDevice(&dev);
     device_ = dev;
+    if (g_no_cublas.load(std::memory_order_relaxed)) {
+        handle_ = nullptr;
+        lt_ = nullptr;
+        stream_ = stream;
+        external_ = true;
+        workspace_ = workspace;
+        ws_bytes_ = ws_bytes;
+        scratch_ = scratch;
+        scratch_elems_ = scratch_elems;
+        return true;
+    }
+    cublasHandle_t h = nullptr;
     if (dev >= 0 && dev < 16 && g_prepared[dev] != nullptr) {
         h = g_prepared[dev];
         g_prepared[dev] = nullptr;
@@ -509,13 +609,30 @@ void Gemm::rebind(uint16_t* scratch, int64_t scratch_elems, void* workspace, siz
     scratch_elems_ = scratch_elems;
     workspace_ = workspace;
     ws_bytes_ = ws_bytes;
-    cublasSetWorkspace((cublasHandle_t) handle_, workspace_, ws_bytes);
+    if (handle_ != nullptr) cublasSetWorkspace((cublasHandle_t) handle_, workspace_, ws_bytes);
 }
 
 bool Gemm::init(void* stream, int64_t scratch_elems, std::string& err) {
     // every failure names the call and the real status, so "no VRAM" can be told from a broken install
     int dev = 0;
     if (cudaGetDevice(&dev) == cudaSuccess) device_ = dev;
+    if (g_no_cublas.load(std::memory_order_relaxed)) {
+        handle_ = nullptr;
+        lt_ = nullptr;
+        stream_ = stream;
+        external_ = false;
+        workspace_ = nullptr;
+        ws_bytes_ = 0;
+        if (scratch_elems > 0) {
+            if (const cudaError_t e = cudaMalloc((void**) &scratch_, (size_t) scratch_elems * 2); e != cudaSuccess) {
+                err = "prefill gemm: dequant scratch of " + std::to_string(scratch_elems * 2 >> 20) + " MiB: " +
+                      cudaGetErrorString(e);
+                return false;
+            }
+        }
+        scratch_elems_ = scratch_elems;
+        return true;
+    }
     cublasHandle_t h = nullptr;
     if (const cublasStatus_t s = cublasCreate(&h); s != CUBLAS_STATUS_SUCCESS) {
         err = "prefill gemm: cublasCreate: cuBLAS status " + std::to_string((int) s);
@@ -555,6 +672,23 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
 
 void Gemm::product(int type, const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy,
                    float beta, const char* what) {
+    if (g_no_cublas.load(std::memory_order_relaxed)) {
+        if (type == CUDA_R_16F && beta == 0.0f && f16_wide(X, W, Y, f16::Out::FP32, T, N, K, ldy)) {
+            f16::gemm(X, W, Y, f16::Out::FP32, T, N, K, ldy, stream_);
+            return;
+        }
+        if (type == CUDA_R_16BF || type == CUDA_R_16F) {
+            const bool f16 = (type == CUDA_R_16F);
+            if (K % 8 == 0 && ((uintptr_t) X & 15) == 0 && ((uintptr_t) W & 15) == 0) {
+                thin(f16, X, W, Y, T, N, K, ldy, beta, (cudaStream_t) stream_);
+            } else {
+                general_gemm16(f16, X, W, Y, T, N, K, ldy, beta, (cudaStream_t) stream_);
+            }
+            return;
+        }
+        basalt::log::error("basalt", "prefill gemm (--no-cublas): unsupported type %d for %s", type, what);
+        std::exit(1);
+    }
     if ((type == CUDA_R_16BF || type == CUDA_R_16F) && thin_fits(X, W, N, K, beta)) {
         thin(type == CUDA_R_16F, X, W, Y, T, N, K, ldy, beta, (cudaStream_t) stream_);
         return;

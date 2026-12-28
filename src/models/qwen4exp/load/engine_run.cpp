@@ -18,6 +18,7 @@
 #include "context.hpp"
 #include "basalt/models/qwen4exp/decode/dflash2_vocab.hpp"
 #include "basalt/models/qwen4exp/decode/native_dense.hpp"
+#include "basalt/models/qwen4exp/prefill/gemm.hpp"
 #include "dense_i8.hpp"
 #include "pipe_batch_gate.hpp"
 #include "../../../program/generate/run.hpp"
@@ -29,6 +30,9 @@ namespace basalt::models::qwen4exp {
 
 int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     using namespace basalt::models::qwen4exp::generate;
+    basalt::prefill::Gemm::set_no_cublas(o.no_cublas);
+    if (o.no_cublas)
+        basalt::log::info("basalt generate", "cuBLAS disabled (--no-cublas): using custom sm_89 CUDA GEMM kernels");
     if (o.serve && o.release_vram_commit) basalt::platform::protect_vram_context();
     Context context;
     std::string& ppl_base = o.ppl_base;

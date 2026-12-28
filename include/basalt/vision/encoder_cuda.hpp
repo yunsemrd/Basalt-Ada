@@ -38,6 +38,8 @@ public:
     size_t weights_bytes() const;
     /// Whether the staged weight image is page-locked (false when the driver refused pinning and the image is pageable).
     bool weights_pinned() const;
+    /// Opt-in --no-cublas mode: skip cuBLAS handle/workspace and run BF16/FP32 GEMMs on custom CUDA kernels.
+    void set_no_cublas(bool on);
     /// Test hook: makes the next `stage` with `pinned` see the driver refuse page-locked memory.
     void set_fail_pinned_weights(bool fail);
     size_t arena_bytes(int max_tokens) const;

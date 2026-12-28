@@ -217,6 +217,7 @@ int vision(Context& context) {
     if (o.vision_in_engine && o.serve) {
         const auto t0 = Clock::now();
         const basalt::core::OnDevice on_vis(tp_on ? context.tp->dev : 0);
+        vis_enc.set_no_cublas(o.no_cublas);
         std::string verr;
         basalt::vision::Mmproj mp;
         if (context.srcs->vision.empty()) verr = o.model + " has no vision/mmproj section";

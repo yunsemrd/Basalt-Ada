@@ -86,6 +86,215 @@ constexpr int kChunkRows = 8192;
 
 size_t up(size_t n) { return (n + kAlign - 1) / kAlign * kAlign; }
 
+// Custom sm_89 BF16 MMA and FP32 tiled GEMM kernels used when --no-cublas is enabled.
+// Computes Y[M][N] = X[M][K] . W[N][K]^T (row-major, FP32 output, beta = 0).
+constexpr int VG_BM = 64, VG_BN = 64, VG_BK = 64, VG_ST = 3;
+constexpr int VG_SMEM = VG_ST * (VG_BM + VG_BN) * VG_BK * 2;
+__device__ __forceinline__ int vg_at(int row, int ch) { return row * VG_BK + ((ch ^ (row & 7)) << 3); }
+__device__ __forceinline__ void vg_cp16(void* smem, const void* gmem, bool valid) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const unsigned sa = (unsigned) __cvta_generic_to_shared(smem);
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(sa), "l"(gmem), "r"(valid ? 16 : 0));
+#else
+    (void) smem; (void) gmem; (void) valid;
+#endif
+}
+__device__ __forceinline__ void vg_ldsm4(uint32_t (&r)[4], const void* smem) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const unsigned sa = (unsigned) __cvta_generic_to_shared(smem);
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+                 : "r"(sa));
+#else
+    (void) smem; r[0] = r[1] = r[2] = r[3] = 0;
+#endif
+}
+__device__ __forceinline__ void vg_mma_bf16(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
+                 "{%0,%1,%2,%3};\n"
+                 : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#else
+    (void) d; (void) a; (void) b0; (void) b1;
+#endif
+}
+
+__global__ void __launch_bounds__(128) vis_bf16_gemm_kernel(const uint16_t* __restrict__ X,
+                                                            const uint16_t* __restrict__ W,
+                                                            float* __restrict__ Y, int M, int N, int K) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    extern __shared__ __align__(16) uint16_t vg_smem[];
+    uint16_t* As = vg_smem;
+    uint16_t* Bs = vg_smem + VG_ST * VG_BM * VG_BK;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int64_t m0 = (int64_t) blockIdx.y * VG_BM;
+    const int64_t n0 = (int64_t) blockIdx.x * VG_BN;
+    const int KT = (K + VG_BK - 1) / VG_BK;
+    auto load = [&](int st, int kt) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int id = tid + i * 128, row = id >> 3, ch = id & 7;
+            const int k_col = kt * VG_BK + ch * 8;
+            const bool ok = (m0 + row < M) && (k_col < K);
+            const uint16_t* gptr = ok ? (X + (m0 + row) * K + k_col) : X;
+            vg_cp16(As + st * VG_BM * VG_BK + vg_at(row, ch), gptr, ok);
+        }
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int id = tid + i * 128, row = id >> 3, ch = id & 7;
+            const int k_col = kt * VG_BK + ch * 8;
+            const bool ok = (n0 + row < N) && (k_col < K);
+            const uint16_t* gptr = ok ? (W + (n0 + row) * K + k_col) : W;
+            vg_cp16(Bs + st * VG_BN * VG_BK + vg_at(row, ch), gptr, ok);
+        }
+        asm volatile("cp.async.commit_group;\n" ::);
+    };
+    const int wm = warp >> 1, wn = warp & 1;
+    float acc[2][4][4] = {};
+#pragma unroll
+    for (int s = 0; s < VG_ST - 1; ++s) {
+        if (s < KT) load(s, s);
+        else asm volatile("cp.async.commit_group;\n" ::);
+    }
+#pragma unroll 1
+    for (int kt = 0; kt < KT; ++kt) {
+        asm volatile("cp.async.wait_group %0;\n" ::"n"(VG_ST - 2));
+        __syncthreads();
+        if (kt + VG_ST - 1 < KT) load((kt + VG_ST - 1) % VG_ST, kt + VG_ST - 1);
+        else asm volatile("cp.async.commit_group;\n" ::);
+        const uint16_t* a_s = As + (kt % VG_ST) * VG_BM * VG_BK;
+        const uint16_t* b_s = Bs + (kt % VG_ST) * VG_BN * VG_BK;
+#pragma unroll
+        for (int kk = 0; kk < VG_BK / 16; ++kk) {
+            uint32_t a[2][4], b[2][4];
+#pragma unroll
+            for (int mt = 0; mt < 2; ++mt)
+                vg_ldsm4(a[mt], a_s + vg_at(wm * 32 + mt * 16 + (lane & 15), kk * 2 + (lane >> 4)));
+#pragma unroll
+            for (int nb = 0; nb < 2; ++nb)
+                vg_ldsm4(b[nb], b_s + vg_at(wn * 32 + nb * 16 + (lane & 7) + ((lane >> 4) << 3), kk * 2 + ((lane >> 3) & 1)));
+#pragma unroll
+            for (int mt = 0; mt < 2; ++mt)
+#pragma unroll
+                for (int nt = 0; nt < 4; ++nt)
+                    vg_mma_bf16(acc[mt][nt], a[mt], b[nt >> 1][(nt & 1) * 2], b[nt >> 1][(nt & 1) * 2 + 1]);
+        }
+    }
+    const int g = lane >> 2, q = lane & 3;
+#pragma unroll
+    for (int mt = 0; mt < 2; ++mt)
+#pragma unroll
+        for (int rh = 0; rh < 2; ++rh) {
+            const int64_t m = m0 + wm * 32 + mt * 16 + rh * 8 + g;
+            if (m >= M) continue;
+#pragma unroll
+            for (int nt = 0; nt < 4; ++nt)
+#pragma unroll
+                for (int e = 0; e < 2; ++e) {
+                    const int64_t n = n0 + wn * 32 + nt * 8 + 2 * q + e;
+                    if (n >= N) continue;
+                    Y[m * N + n] = acc[mt][nt][rh * 2 + e];
+                }
+        }
+#else
+    (void) X; (void) W; (void) Y; (void) M; (void) N; (void) K;
+#endif
+}
+
+__global__ void __launch_bounds__(256) vis_bf16_gemm_fallback_kernel(const uint16_t* __restrict__ X,
+                                                                     const uint16_t* __restrict__ W,
+                                                                     float* __restrict__ Y, int M, int N, int K) {
+    __shared__ float As[64][17];
+    __shared__ float Bs[64][17];
+    const int tx = threadIdx.x, ty = threadIdx.y;
+    const int64_t m0 = (int64_t) blockIdx.y * 64;
+    const int64_t n0 = (int64_t) blockIdx.x * 64;
+    float acc[4][4] = {};
+    for (int k0 = 0; k0 < K; k0 += 16) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int r = ty + i * 16;
+            const int64_t mr = m0 + r;
+            const int64_t nr = n0 + r;
+            const int kc = k0 + tx;
+            As[r][tx] = (mr < M && kc < K) ? __uint_as_float((uint32_t) X[mr * K + kc] << 16) : 0.0f;
+            Bs[r][tx] = (nr < N && kc < K) ? __uint_as_float((uint32_t) W[nr * K + kc] << 16) : 0.0f;
+        }
+        __syncthreads();
+#pragma unroll
+        for (int kk = 0; kk < 16; ++kk) {
+            float a[4], b[4];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) a[i] = As[ty * 4 + i][kk];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) b[j] = Bs[tx * 4 + j][kk];
+#pragma unroll
+            for (int i = 0; i < 4; ++i)
+#pragma unroll
+                for (int j = 0; j < 4; ++j) acc[i][j] = fmaf(a[i], b[j], acc[i][j]);
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int64_t m = m0 + ty * 4 + i;
+        if (m >= M) continue;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int64_t n = n0 + tx * 4 + j;
+            if (n >= N) continue;
+            Y[m * N + n] = acc[i][j];
+        }
+    }
+}
+
+__global__ void __launch_bounds__(256) vis_f32_gemm_kernel(const float* __restrict__ X, const float* __restrict__ W,
+                                                           float* __restrict__ Y, int M, int N, int K) {
+    __shared__ float As[64][17];
+    __shared__ float Bs[64][17];
+    const int tx = threadIdx.x, ty = threadIdx.y;
+    const int64_t m0 = (int64_t) blockIdx.y * 64;
+    const int64_t n0 = (int64_t) blockIdx.x * 64;
+    float acc[4][4] = {};
+    for (int k0 = 0; k0 < K; k0 += 16) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int r = ty + i * 16;
+            const int64_t mr = m0 + r;
+            const int64_t nr = n0 + r;
+            const int kc = k0 + tx;
+            As[r][tx] = (mr < M && kc < K) ? X[mr * K + kc] : 0.0f;
+            Bs[r][tx] = (nr < N && kc < K) ? W[nr * K + kc] : 0.0f;
+        }
+        __syncthreads();
+#pragma unroll
+        for (int kk = 0; kk < 16; ++kk) {
+            float a[4], b[4];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) a[i] = As[ty * 4 + i][kk];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) b[j] = Bs[tx * 4 + j][kk];
+#pragma unroll
+            for (int i = 0; i < 4; ++i)
+#pragma unroll
+                for (int j = 0; j < 4; ++j) acc[i][j] = fmaf(a[i], b[j], acc[i][j]);
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int64_t m = m0 + ty * 4 + i;
+        if (m >= M) continue;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int64_t n = n0 + tx * 4 + j;
+            if (n >= N) continue;
+            Y[m * N + n] = acc[i][j];
+        }
+    }
+}
+
 }  // namespace
 
 struct CudaEncoder::Impl {
@@ -127,6 +336,7 @@ struct CudaEncoder::Impl {
     float *stdb = nullptr, *stds = nullptr;
     cudaStream_t stream = nullptr;
     cublasHandle_t blas = nullptr;
+    bool no_cublas = false;
     int device = -1;
     int image_device = -1;
     std::string err;
@@ -234,32 +444,55 @@ struct CudaEncoder::Impl {
         size_t total() const { return patches + x + g + act + rope + q + k + v + out + blas; }
     };
     Work work(size_t N) const {
+        const size_t blas_ws = no_cublas ? 0 : kBlasWorkspace;
         if (pool) {   // the picture's bytes, the patches' rows, the gate and up products side by side
             const size_t gcols = std::max({(size_t) 3 * E, (size_t) 2 * F}), acols = std::max({(size_t) E, (size_t) F, (size_t) PV});
             return {up(N * (size_t) PV), up(N * E * 4), up(N * gcols * 4), up(N * acols * 2), up(N * 36 * 2 * 4),
                     up((size_t) H * N * DP * 2), up((size_t) H * N * DP * 2), up((size_t) H * N * DP * 2),
-                    up(N / ((size_t) K * K) * (size_t) proj * 4), kBlasWorkspace};
+                    up(N / ((size_t) K * K) * (size_t) proj * 4), blas_ws};
         }
         if (cls) {   // the picture's bytes, the sequence (class token first), a chunk's products
             const size_t T = N + 1, C = std::min<size_t>(T, kChunkRows);
             const size_t gcols = std::max<size_t>({(size_t) 3 * E, (size_t) F, (size_t) 4 * E}), acols = std::max<size_t>(gcols, (size_t) PV);
             return {up(N * (size_t) patch * patch * 3), up(T * E * 4), up(C * gcols * 4), up(C * acols * 2), up(T * 32 * 2 * 4),
                     up((size_t) H * T * DP * 2), up((size_t) H * T * DP * 2), up((size_t) H * T * DP * 2),
-                    up(N / 4 * (size_t) proj * 4), kBlasWorkspace};
+                    up(N / 4 * (size_t) proj * 4), blas_ws};
         }
         return {up(N * 768 * 4), up(N * E * 4), up(N * F * 4), up(N * F * 2), up(N * 36 * 2 * 4),
                 up((size_t) H * N * DP * 2), up((size_t) H * N * DP * 2), up((size_t) H * N * DP * 2),
-                up((N / 4 + (hy4 ? kNewlineRows : 0)) * (size_t) proj * 4), kBlasWorkspace};
+                up((N / 4 + (hy4 ? kNewlineRows : 0)) * (size_t) proj * 4), blas_ws};
     }
 
     // Y[M][N] = X[M][K] . W[N][K]^T
     bool gemm_bf16(const __nv_bfloat16* X, const __nv_bfloat16* W, float* Y, int M, int N, int K) {
+        if (no_cublas) {
+            if (M <= 0 || N <= 0) return true;
+            const auto* x16 = reinterpret_cast<const uint16_t*>(X);
+            const auto* w16 = reinterpret_cast<const uint16_t*>(W);
+            const dim3 grid((unsigned) ((N + VG_BN - 1) / VG_BN), (unsigned) ((M + VG_BM - 1) / VG_BM));
+            if (K % 8 == 0 && ((uintptr_t) x16 & 15) == 0 && ((uintptr_t) w16 & 15) == 0) {
+                vis_bf16_gemm_kernel<<<grid, 128, VG_SMEM, stream>>>(x16, w16, Y, M, N, K);
+            } else {
+                const dim3 block(16, 16);
+                vis_bf16_gemm_fallback_kernel<<<grid, block, 0, stream>>>(x16, w16, Y, M, N, K);
+            }
+            CK(cudaGetLastError());
+            return true;
+        }
         const float one = 1.f, zero = 0.f;
         CB(cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &one, W, CUDA_R_16BF, K, X, CUDA_R_16BF, K, &zero, Y,
                         CUDA_R_32F, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
         return true;
     }
     bool gemm_f32(const float* X, const float* W, float* Y, int M, int N, int K) {
+        if (no_cublas) {
+            if (M <= 0 || N <= 0) return true;
+            const dim3 grid((unsigned) ((N + 63) / 64), (unsigned) ((M + 63) / 64));
+            const dim3 block(16, 16);
+            vis_f32_gemm_kernel<<<grid, block, 0, stream>>>(X, W, Y, M, N, K);
+            CK(cudaGetLastError());
+            return true;
+        }
         const float one = 1.f, zero = 0.f;
         CB(cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &one, W, CUDA_R_32F, K, X, CUDA_R_32F, K, &zero, Y,
                         CUDA_R_32F, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
@@ -267,15 +500,16 @@ struct CudaEncoder::Impl {
     }
 
     bool create(std::string& e) {
-        if (stream && blas) return true;
+        if (stream && (no_cublas || blas)) return true;
         int dev = -1;
         if (cudaGetDevice(&dev) != cudaSuccess) {
             (void) cudaGetLastError();
             e = "cannot query the encoder's CUDA device";
             return false;
         }
-        if (cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) != cudaSuccess || cublasCreate(&blas) != CUBLAS_STATUS_SUCCESS ||
-            cublasSetStream(blas, stream) != CUBLAS_STATUS_SUCCESS ||
+        if (cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) != cudaSuccess ||
+            (!no_cublas && (cublasCreate(&blas) != CUBLAS_STATUS_SUCCESS ||
+                            cublasSetStream(blas, stream) != CUBLAS_STATUS_SUCCESS)) ||
             cudaStreamCreateWithFlags(&copy_stream, cudaStreamNonBlocking) != cudaSuccess ||
             cudaEventCreateWithFlags(&copied[0], cudaEventDisableTiming) != cudaSuccess ||
             cudaEventCreateWithFlags(&copied[1], cudaEventDisableTiming) != cudaSuccess ||
@@ -628,7 +862,7 @@ struct CudaEncoder::Impl {
         qh = (__half*) next(w.q); kh = (__half*) next(w.k); vh = (__half*) next(w.v);
         d_out = (float*) next(w.out);
         uint8_t* ws = next(w.blas);
-        CB(cublasSetWorkspace(blas, ws, w.blas));
+        if (!no_cublas) CB(cublasSetWorkspace(blas, ws, w.blas));
         CK(cudaMemcpyAsync(arena, image, pool ? o_layers : wbytes, cudaMemcpyHostToDevice, stream));
         // the padding columns of q, k, v stay zero for good: the kernels write columns 0..71 only
         if (DP != D) {
@@ -937,6 +1171,7 @@ bool CudaEncoder::staged() const { return impl_->image != nullptr; }
 bool CudaEncoder::create(std::string& err) { return impl_->create(err); }
 size_t CudaEncoder::weights_bytes() const { return impl_->wbytes; }
 bool CudaEncoder::weights_pinned() const { return impl_->image_pinned; }
+void CudaEncoder::set_no_cublas(bool on) { impl_->no_cublas = on; }
 void CudaEncoder::set_fail_pinned_weights(bool fail) { impl_->fail_pinned_weights = fail; }
 size_t CudaEncoder::arena_bytes(int max_tokens) const { return impl_->arena_bytes(max_tokens); }
 bool CudaEncoder::attach(void* arena, size_t bytes, int max_tokens, std::string& err) {

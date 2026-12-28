@@ -86,6 +86,8 @@
 "                       and after each image/video encode, reloading unbuffered from disk on demand\n"
 "  --low-ram            minimize standing host RAM: read cold token_embd rows unbuffered from disk\n"
 "                       with a small LRU cache, shrink prefill/adaptive staging rings, and free cpu_rows after prefill\n"
+"  --no-cublas          do not load cuBLAS/cuBLASLt; run prefill and vision BF16/FP16/FP32 GEMMs on custom\n"
+"                       CUDA kernels (saves ~506 MB host RAM and ~62 MiB VRAM)\n"
 "  --prompt-tight-staging  on a card short of expert staging room, try to keep a long prompt in chunks\n"
 "                       (one staging layer, or a layer's experts in slices) before decode windows:\n"
 "                       much faster reads, further from the reference\n"

@@ -82,6 +82,8 @@ struct Options : CommonOptions {
     /// --low-ram: minimize standing host RAM (on-demand unbuffered token_embd rows with small LRU, smaller staging rings,
     /// and releasing cpu_rows after prefill).
     bool low_ram = false;
+    /// --no-cublas: avoid loading cuBLAS/cuBLASLt and route prefill & vision GEMMs to custom sm_89 CUDA kernels.
+    bool no_cublas = false;
     int64_t vram_segment_mib = model::flag_default::vram_segment_mib;
     /// Batched prompt processing in chunks of this many tokens (0 = the token path).
     int64_t prefill_chunk = 0;
