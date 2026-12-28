@@ -394,6 +394,8 @@ struct NativeEmbed::DiskState {
 void set_native_embed(const NativeEmbed* e) { g_embed = e; }
 const NativeEmbed* native_embed() { return g_embed; }
 
+NativeEmbed::NativeEmbed() = default;
+
 NativeEmbed::~NativeEmbed() {
     disk_.reset();
     if (hot_) cudaFree(hot_);

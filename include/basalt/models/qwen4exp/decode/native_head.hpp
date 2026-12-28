@@ -89,7 +89,7 @@ private:
 /// instead of the canonical table when it is set (`set_native_embed`).
 class NativeEmbed {
 public:
-    NativeEmbed() = default;
+    NativeEmbed();
     ~NativeEmbed();
     NativeEmbed(const NativeEmbed&) = delete;
     NativeEmbed& operator=(const NativeEmbed&) = delete;
