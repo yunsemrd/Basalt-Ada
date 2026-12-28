@@ -371,9 +371,13 @@ bool Engine::ensure_adapt_stage() {
             return false;
         }
     }
-    const std::initializer_list<int> try_slots = o.low_ram ? std::initializer_list<int>{4, 2}
-                                                           : std::initializer_list<int>{kAdaptStageSlots, 16, 8, 4, 2};
-    for (int n : try_slots) {
+    static constexpr int kLowSlots[] = {4, 2};
+    static constexpr int kDefaultSlots[] = {kAdaptStageSlots, 16, 8, 4, 2};
+    const int* slots = o.low_ram ? kLowSlots : kDefaultSlots;
+    const size_t nslots = o.low_ram ? (sizeof(kLowSlots) / sizeof(kLowSlots[0]))
+                                    : (sizeof(kDefaultSlots) / sizeof(kDefaultSlots[0]));
+    for (size_t idx = 0; idx < nslots; ++idx) {
+        const int n = slots[idx];
         void* p = nullptr;
         if (cudaHostAlloc(&p, (size_t) n * stride, cudaHostAllocPortable) == cudaSuccess && p != nullptr) {
             adapt_stage_ = (uint8_t*) p;

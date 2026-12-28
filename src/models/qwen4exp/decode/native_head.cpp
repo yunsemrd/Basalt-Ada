@@ -386,13 +386,10 @@ struct NativeEmbed::DiskState {
             std::memcpy(cache_data.data() + (size_t) slot * row_bytes, dst, row_bytes);
         }
     }
+    static void CUDART_CB gather_host_fn(void* user) {
+        NativeEmbed::disk_gather_cb(user);
+    }
 };
-
-namespace {
-void CUDART_CB disk_gather_host_fn(void* user) {
-    NativeEmbed::disk_gather_cb(user);
-}
-}
 
 void set_native_embed(const NativeEmbed* e) { g_embed = e; }
 const NativeEmbed* native_embed() { return g_embed; }
@@ -583,7 +580,7 @@ void NativeEmbed::gather_dev(const int32_t* tokens, int64_t n_tok, float* out, v
             const int64_t k = std::min<int64_t>(DiskState::kMaxStaged, n_tok - off);
             cudaMemcpyAsync(ds.h_tok, tokens + off, (size_t) k * sizeof(int32_t), cudaMemcpyDeviceToHost, s);
             const EmbedGatherCall& call = hot ? ds.calls_hot[k] : ds.calls_all[k];
-            cudaLaunchHostFunc(s, disk_gather_host_fn, const_cast<EmbedGatherCall*>(&call));
+            cudaLaunchHostFunc(s, DiskState::gather_host_fn, const_cast<EmbedGatherCall*>(&call));
             if (hot && ds.d_rows_dev != nullptr) {
                 cudaMemcpyAsync(ds.d_rows_dev, ds.h_rows, (size_t) k * row_, cudaMemcpyHostToDevice, s);
                 basalt::kernels::iq_embed_rows_staged(type_, ds.d_rows_dev, row_, tokens + off, k, n_embd_,

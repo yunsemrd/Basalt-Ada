@@ -120,6 +120,32 @@ __device__ __forceinline__ void vg_mma_bf16(float (&d)[4], const uint32_t (&a)[4
 #endif
 }
 
+__device__ __forceinline__ void vg_load_tile(uint16_t* As, uint16_t* Bs, const uint16_t* __restrict__ X,
+                                             const uint16_t* __restrict__ W, int64_t m0, int64_t n0, int M, int N, int K,
+                                             int tid, int st, int kt) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int id = tid + i * 128, row = id >> 3, ch = id & 7;
+        const int k_col = kt * VG_BK + ch * 8;
+        const bool ok = (m0 + row < M) && (k_col < K);
+        const uint16_t* gptr = ok ? (X + (m0 + row) * K + k_col) : X;
+        vg_cp16(As + st * VG_BM * VG_BK + vg_at(row, ch), gptr, ok);
+    }
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int id = tid + i * 128, row = id >> 3, ch = id & 7;
+        const int k_col = kt * VG_BK + ch * 8;
+        const bool ok = (n0 + row < N) && (k_col < K);
+        const uint16_t* gptr = ok ? (W + (n0 + row) * K + k_col) : W;
+        vg_cp16(Bs + st * VG_BN * VG_BK + vg_at(row, ch), gptr, ok);
+    }
+    asm volatile("cp.async.commit_group;\n" ::);
+#else
+    (void) As; (void) Bs; (void) X; (void) W; (void) m0; (void) n0; (void) M; (void) N; (void) K; (void) tid; (void) st; (void) kt;
+#endif
+}
+
 __global__ void __launch_bounds__(128) vis_bf16_gemm_kernel(const uint16_t* __restrict__ X,
                                                             const uint16_t* __restrict__ W,
                                                             float* __restrict__ Y, int M, int N, int K) {
@@ -131,37 +157,18 @@ __global__ void __launch_bounds__(128) vis_bf16_gemm_kernel(const uint16_t* __re
     const int64_t m0 = (int64_t) blockIdx.y * VG_BM;
     const int64_t n0 = (int64_t) blockIdx.x * VG_BN;
     const int KT = (K + VG_BK - 1) / VG_BK;
-    auto load = [&](int st, int kt) {
-#pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            const int id = tid + i * 128, row = id >> 3, ch = id & 7;
-            const int k_col = kt * VG_BK + ch * 8;
-            const bool ok = (m0 + row < M) && (k_col < K);
-            const uint16_t* gptr = ok ? (X + (m0 + row) * K + k_col) : X;
-            vg_cp16(As + st * VG_BM * VG_BK + vg_at(row, ch), gptr, ok);
-        }
-#pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            const int id = tid + i * 128, row = id >> 3, ch = id & 7;
-            const int k_col = kt * VG_BK + ch * 8;
-            const bool ok = (n0 + row < N) && (k_col < K);
-            const uint16_t* gptr = ok ? (W + (n0 + row) * K + k_col) : W;
-            vg_cp16(Bs + st * VG_BN * VG_BK + vg_at(row, ch), gptr, ok);
-        }
-        asm volatile("cp.async.commit_group;\n" ::);
-    };
     const int wm = warp >> 1, wn = warp & 1;
     float acc[2][4][4] = {};
 #pragma unroll
     for (int s = 0; s < VG_ST - 1; ++s) {
-        if (s < KT) load(s, s);
+        if (s < KT) vg_load_tile(As, Bs, X, W, m0, n0, M, N, K, tid, s, s);
         else asm volatile("cp.async.commit_group;\n" ::);
     }
 #pragma unroll 1
     for (int kt = 0; kt < KT; ++kt) {
         asm volatile("cp.async.wait_group %0;\n" ::"n"(VG_ST - 2));
         __syncthreads();
-        if (kt + VG_ST - 1 < KT) load((kt + VG_ST - 1) % VG_ST, kt + VG_ST - 1);
+        if (kt + VG_ST - 1 < KT) vg_load_tile(As, Bs, X, W, m0, n0, M, N, K, tid, (kt + VG_ST - 1) % VG_ST, kt + VG_ST - 1);
         else asm volatile("cp.async.commit_group;\n" ::);
         const uint16_t* a_s = As + (kt % VG_ST) * VG_BM * VG_BK;
         const uint16_t* b_s = Bs + (kt % VG_ST) * VG_BN * VG_BK;

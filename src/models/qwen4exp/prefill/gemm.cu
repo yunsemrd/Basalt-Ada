@@ -179,6 +179,11 @@ __global__ void __launch_bounds__(128) thin_kernel(const uint16_t* __restrict__ 
         }
 }
 template <bool F16>
+__device__ __forceinline__ float gemm16_to_f32(uint16_t bits) {
+    if constexpr (F16) return __half2float(__ushort_as_half(bits));
+    else return __uint_as_float((uint32_t) bits << 16);
+}
+template <bool F16>
 __global__ void __launch_bounds__(256) general_gemm16_kernel(const uint16_t* __restrict__ X,
                                                              const uint16_t* __restrict__ W,
                                                              float* __restrict__ Y, int64_t T, int64_t N, int64_t K,
@@ -188,10 +193,6 @@ __global__ void __launch_bounds__(256) general_gemm16_kernel(const uint16_t* __r
     const int tx = threadIdx.x, ty = threadIdx.y;
     const int64_t m0 = (int64_t) blockIdx.y * 64;
     const int64_t n0 = (int64_t) blockIdx.x * 64;
-    auto to_f32 = [](uint16_t bits) -> float {
-        if constexpr (F16) return __half2float(__ushort_as_half(bits));
-        else return __uint_as_float((uint32_t) bits << 16);
-    };
     float acc[4][4] = {};
     for (int64_t k0 = 0; k0 < K; k0 += 16) {
 #pragma unroll
@@ -200,8 +201,8 @@ __global__ void __launch_bounds__(256) general_gemm16_kernel(const uint16_t* __r
             const int64_t mr = m0 + r;
             const int64_t nr = n0 + r;
             const int64_t kc = k0 + tx;
-            As[r][tx] = (mr < T && kc < K) ? to_f32(X[mr * K + kc]) : 0.0f;
-            Bs[r][tx] = (nr < N && kc < K) ? to_f32(W[nr * K + kc]) : 0.0f;
+            As[r][tx] = (mr < T && kc < K) ? gemm16_to_f32<F16>(X[mr * K + kc]) : 0.0f;
+            Bs[r][tx] = (nr < N && kc < K) ? gemm16_to_f32<F16>(W[nr * K + kc]) : 0.0f;
         }
         __syncthreads();
 #pragma unroll
