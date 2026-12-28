@@ -2,6 +2,7 @@
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/log.hpp"
+#include "basalt/platform/memory.hpp"
 #include "basalt/vision/encoder_cuda.hpp"
 
 #include <cublas_v2.h>
@@ -14,6 +15,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <new>
 
 #include "basalt/vision/preprocess.hpp"
 #include "hy4_weights.hpp"
@@ -130,6 +132,7 @@ struct CudaEncoder::Impl {
     std::string err;
     // weight image
     uint8_t* image = nullptr;
+    size_t image_bytes = 0;
     bool image_pinned = false;
     bool fail_pinned_weights = false;   // test hook: the driver refuses page-locked memory
     size_t wbytes = 0;
@@ -183,13 +186,14 @@ struct CudaEncoder::Impl {
             const basalt::core::OnDevice od(image_device >= 0 ? image_device : device);
             cudaFreeHost(image);
         } else {
-            std::free(image);
+            basalt::platform::free_reclaimable(image, image_bytes);
         }
         image = nullptr;
+        image_bytes = 0;
         image_pinned = false;
         image_device = -1;
     }
-    // the weight image's host memory: page-locked when `pinned` and the driver allows it, else pageable host memory
+    // the weight image's host memory: page-locked when `pinned` and the driver allows it, else reclaimable pageable memory
     bool alloc_image(bool pinned, std::string& e) {
         release_image();
         if (pinned) {
@@ -200,17 +204,24 @@ struct CudaEncoder::Impl {
                                        ? cudaErrorMemoryAllocation
                                        : cudaHostAlloc((void**) &image, wbytes, cudaHostAllocDefault);
             if (ce == cudaSuccess) {
+                image_bytes = wbytes;
                 image_pinned = true;
                 return true;
             }
             (void) cudaGetLastError();
             image = nullptr;
+            image_bytes = 0;
             image_device = -1;
             basalt::log::warn("basalt vision",
                               "cannot pin %.0f MiB for the image encoder weights (%s), falling back to pageable memory",
                               (double) wbytes / 1048576.0, cudaGetErrorString(ce));
         }
-        image = (uint8_t*) std::malloc(wbytes);
+        try {
+            image = (uint8_t*) basalt::platform::alloc_reclaimable(wbytes);
+        } catch (const std::bad_alloc&) {
+            image = nullptr;
+        }
+        image_bytes = image ? wbytes : 0;
         image_pinned = false;
         image_device = -1;
         if (!image) { e = "out of memory"; return false; }

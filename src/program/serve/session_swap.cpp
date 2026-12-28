@@ -282,126 +282,131 @@ void SessionRuntime::enc_command(const std::string& cmd) {
         holds[0].active = holds[0].active || solo_busy;
     }
     session().images_begin(holds);
-    const auto ms_since = [](Clock::time_point t) { return (int) std::chrono::duration<double, std::milli>(Clock::now() - t).count(); };
-    const auto write_record = [&](std::FILE* fo, const std::vector<float>& rows, int n, basalt::model::ImageGrid grid) {
-        const int32_t width = n > 0 ? (int32_t) (rows.size() / (size_t) n) : 0;
-        const int32_t hdr[5] = {kEmbeddingsMagic, n, grid.nx, grid.ny, width};
-        return std::fwrite(hdr, sizeof hdr, 1, fo) == 1 && std::fwrite(rows.data(), sizeof(float), rows.size(), fo) == rows.size();
-    };
-    if (video) {
-        std::string vpath, opath;
-        basalt::vision::VideoOptions vo;
-        const basalt::vision::Geometry geo;
-        vo.group_tokens = geo.max_tokens;
-        basalt::vision::Video v;
-        const auto te = Clock::now();
-        if (!session().reads_patches()) vo.fps = 0;   // a request that names no rate takes the model processor's
-        if (!session().reads_patches() && !session().reads_video()) fail = "this model reads no video";
-        else if (!basalt::vision::parse_encv(cmd, vpath, opath, vo, fail)) {
-        } else if (!session().reads_patches()) {   // the model's own processor
-            std::FILE* fo = basalt::platform::open_file_utf8(opath, "wb");
-            const int we = errno;
-            if (!fo) fail = "cannot write " + opath + " (errno " + std::to_string(we) + ")";
-            int groups = 0;
-            basalt::model::ImageGrid grid;
-            std::vector<double> times;
-            const auto put = [&](const std::vector<float>& rows, int n) {
-                if (write_record(fo, rows, n, {0, 0})) return true;
-                fail = "short write to " + opath;
-                return false;
-            };
-            if (fo) {
-                const basalt::model::Result er = session().encode_video(vpath, vo.fps, vo.max_frames, put, groups, grid, times);
-                if (!er.ok() && fail.empty()) fail = er.message;
-                std::fclose(fo);
-            }
-            if (fail.empty())
-                replies.push_back("ENC OK " + std::to_string(groups) + " " + std::to_string(grid.nx) + " " + std::to_string(grid.ny) +
-                                  " " + std::to_string(ms_since(te)) + " " + basalt::vision::times_text(times));
-        } else if (!basalt::vision::read_video(vpath, vo, v, fail)) {
-        } else {
-            std::vector<float> patches, rows;
-            basalt::vision::patchify_video(v.frames, (int) v.indices.size(), v.canvas, geo, patches);
-            std::vector<uint8_t>().swap(v.frames);   // release decoded RGB frames before group encoding
-            const int groups = v.groups(), nx = v.canvas.w / 32, ny = v.canvas.h / 32;
-            if (groups <= 0) {
-                fail = "video has no frames";
-            } else {
-                const size_t per = patches.size() / (size_t) groups;
-                std::FILE* fo = basalt::platform::open_file_utf8(opath, "wb");
-                const int we = errno;                       // the code from the failed open, taken at the failing call
-                if (!fo) fail = "cannot write " + opath + " (errno " + std::to_string(we) + ")";
-                for (int gi = 0; fail.empty() && gi < groups; ++gi) {
-                    const std::vector<float> part(patches.begin() + (ptrdiff_t) (gi * per), patches.begin() + (ptrdiff_t) ((gi + 1) * per));
-                    const basalt::model::Result er = session().encode_patches(part, v.canvas.w, v.canvas.h, rows);
-                    if (!er.ok()) fail = er.message.empty() ? "video encoding failed" : er.message;
-                    else if (!write_record(fo, rows, nx * ny, {nx, ny})) fail = "short write to " + opath;
-                }
-                if (fo) std::fclose(fo);
-                if (fail.empty())
-                    replies.push_back("ENC OK " + std::to_string(groups) + " " + std::to_string(nx) + " " + std::to_string(ny) + " " +
-                                      std::to_string(ms_since(te)) + " " +
-                                      basalt::vision::times_text(basalt::vision::group_times(v.indices, v.fps)));
-            }
-        }
-    } else {
-        std::istringstream in(cmd);
-        std::string word;
-        in >> word;
-        std::vector<std::string> words;
-        constexpr const char* usage = "expected: ENC <image> <out> ...";
-        for (;;) {
-            in >> std::ws;
-            if (in.eof()) break;
-            if (!(in >> std::quoted(word)) || word.empty()) { fail = usage; break; }
-            const int next = in.peek();
-            if (next != std::char_traits<char>::eof() && !std::isspace(static_cast<unsigned char>(next))) {
-                fail = usage;
-                break;
-            }
-            words.push_back(word);
-        }
-        if (words.empty() || words.size() % 2 != 0) fail = usage;
-        for (size_t i = 0; i + 1 < words.size() && fail.empty(); i += 2) {
-            std::vector<uint8_t> bytes;
-            if (std::FILE* fi = basalt::platform::open_file_utf8(words[i], "rb")) {
-                uint8_t buf[16384];
-                for (size_t got = 0; (got = std::fread(buf, 1, sizeof buf, fi)) > 0;)
-                    bytes.insert(bytes.end(), buf, buf + got);
-                std::fclose(fi);
-            }
-            std::vector<float> rows;
-            int rows_n = 0;
-            basalt::model::ImageGrid grid;
+    {
+        struct ImagesDoneGuard {
+            basalt::model::ModelSession& s;
+            ~ImagesDoneGuard() { s.images_done(); }
+        } images_done_guard{session()};
+        const auto ms_since = [](Clock::time_point t) { return (int) std::chrono::duration<double, std::milli>(Clock::now() - t).count(); };
+        const auto write_record = [&](std::FILE* fo, const std::vector<float>& rows, int n, basalt::model::ImageGrid grid) {
+            const int32_t width = n > 0 ? (int32_t) (rows.size() / (size_t) n) : 0;
+            const int32_t hdr[5] = {kEmbeddingsMagic, n, grid.nx, grid.ny, width};
+            return std::fwrite(hdr, sizeof hdr, 1, fo) == 1 && std::fwrite(rows.data(), sizeof(float), rows.size(), fo) == rows.size();
+        };
+        if (video) {
+            std::string vpath, opath;
+            basalt::vision::VideoOptions vo;
+            const basalt::vision::Geometry geo;
+            vo.group_tokens = geo.max_tokens;
+            basalt::vision::Video v;
             const auto te = Clock::now();
-            const basalt::model::Result er = bytes.empty() ? basalt::model::Result{basalt::model::Status::Error, "cannot read the image " + words[i]}
-                                                           : session().encode_image(bytes.data(), bytes.size(), rows, rows_n, grid);
-            if (!er.ok()) { fail = er.message.empty() ? "image encoding failed" : er.message; break; }
-            if (basalt::core::diagnostics().decode_timing)
-                basalt::log::info("basalt serve", "image %zu/%zu: grid %dx%d, %d rows, encoder %d ms",
-                                  i / 2 + 1, words.size() / 2, grid.nx, grid.ny, rows_n, ms_since(te));
-            std::FILE* fo = basalt::platform::open_file_utf8(words[i + 1], "wb");
-            const int we = errno;                           // the code from the failed open, before write_record/fclose touch it
-            const bool ok = fo && write_record(fo, rows, rows_n, grid);
-            if (fo) std::fclose(fo);
-            if (!ok) { fail = "cannot write " + words[i + 1] + (fo ? "" : " (errno " + std::to_string(we) + ")"); break; }
-            std::string handle;
-            if (retain) {
-                Block block;
-                block.n_rows = rows_n;
-                block.grid = grid;
-                const int64_t dims[3] = {rows_n, grid.nx, grid.ny};
-                block.hash = fnv1a(dims, sizeof dims);
-                block.hash = fnv1a(rows.data(), rows.size() * sizeof(float), block.hash);
-                block.rows = std::make_shared<const std::vector<float>>(std::move(rows));
-                handle = media_cache.put(std::move(block));
+            if (!session().reads_patches()) vo.fps = 0;   // a request that names no rate takes the model processor's
+            if (!session().reads_patches() && !session().reads_video()) fail = "this model reads no video";
+            else if (!basalt::vision::parse_encv(cmd, vpath, opath, vo, fail)) {
+            } else if (!session().reads_patches()) {   // the model's own processor
+                std::FILE* fo = basalt::platform::open_file_utf8(opath, "wb");
+                const int we = errno;
+                if (!fo) fail = "cannot write " + opath + " (errno " + std::to_string(we) + ")";
+                int groups = 0;
+                basalt::model::ImageGrid grid;
+                std::vector<double> times;
+                const auto put = [&](const std::vector<float>& rows, int n) {
+                    if (write_record(fo, rows, n, {0, 0})) return true;
+                    fail = "short write to " + opath;
+                    return false;
+                };
+                if (fo) {
+                    const basalt::model::Result er = session().encode_video(vpath, vo.fps, vo.max_frames, put, groups, grid, times);
+                    if (!er.ok() && fail.empty()) fail = er.message;
+                    std::fclose(fo);
+                }
+                if (fail.empty())
+                    replies.push_back("ENC OK " + std::to_string(groups) + " " + std::to_string(grid.nx) + " " + std::to_string(grid.ny) +
+                                      " " + std::to_string(ms_since(te)) + " " + basalt::vision::times_text(times));
+            } else if (!basalt::vision::read_video(vpath, vo, v, fail)) {
+            } else {
+                std::vector<float> patches, rows;
+                basalt::vision::patchify_video(v.frames, (int) v.indices.size(), v.canvas, geo, patches);
+                std::vector<uint8_t>().swap(v.frames);   // release decoded RGB frames before group encoding
+                const int groups = v.groups(), nx = v.canvas.w / 32, ny = v.canvas.h / 32;
+                if (groups <= 0) {
+                    fail = "video has no frames";
+                } else {
+                    const size_t per = patches.size() / (size_t) groups;
+                    std::FILE* fo = basalt::platform::open_file_utf8(opath, "wb");
+                    const int we = errno;                       // the code from the failed open, taken at the failing call
+                    if (!fo) fail = "cannot write " + opath + " (errno " + std::to_string(we) + ")";
+                    for (int gi = 0; fail.empty() && gi < groups; ++gi) {
+                        const std::vector<float> part(patches.begin() + (ptrdiff_t) (gi * per), patches.begin() + (ptrdiff_t) ((gi + 1) * per));
+                        const basalt::model::Result er = session().encode_patches(part, v.canvas.w, v.canvas.h, rows);
+                        if (!er.ok()) fail = er.message.empty() ? "video encoding failed" : er.message;
+                        else if (!write_record(fo, rows, nx * ny, {nx, ny})) fail = "short write to " + opath;
+                    }
+                    if (fo) std::fclose(fo);
+                    if (fail.empty())
+                        replies.push_back("ENC OK " + std::to_string(groups) + " " + std::to_string(nx) + " " + std::to_string(ny) + " " +
+                                          std::to_string(ms_since(te)) + " " +
+                                          basalt::vision::times_text(basalt::vision::group_times(v.indices, v.fps)));
+                }
             }
-            const std::string fit = grid.w > 0 && grid.h > 0 ? " fit=" + std::to_string(grid.w) + "x" + std::to_string(grid.h) : "";
-            replies.push_back("ENC OK " + std::to_string(rows_n) + " " + std::to_string(grid.nx) + " " + std::to_string(grid.ny) + " " +
-                              std::to_string(ms_since(te)) + fit + (handle.empty() ? "" : " media=" + handle));
+        } else {
+            std::istringstream in(cmd);
+            std::string word;
+            in >> word;
+            std::vector<std::string> words;
+            constexpr const char* usage = "expected: ENC <image> <out> ...";
+            for (;;) {
+                in >> std::ws;
+                if (in.eof()) break;
+                if (!(in >> std::quoted(word)) || word.empty()) { fail = usage; break; }
+                const int next = in.peek();
+                if (next != std::char_traits<char>::eof() && !std::isspace(static_cast<unsigned char>(next))) {
+                    fail = usage;
+                    break;
+                }
+                words.push_back(word);
+            }
+            if (words.empty() || words.size() % 2 != 0) fail = usage;
+            for (size_t i = 0; i + 1 < words.size() && fail.empty(); i += 2) {
+                std::vector<uint8_t> bytes;
+                if (std::FILE* fi = basalt::platform::open_file_utf8(words[i], "rb")) {
+                    uint8_t buf[16384];
+                    for (size_t got = 0; (got = std::fread(buf, 1, sizeof buf, fi)) > 0;)
+                        bytes.insert(bytes.end(), buf, buf + got);
+                    std::fclose(fi);
+                }
+                std::vector<float> rows;
+                int rows_n = 0;
+                basalt::model::ImageGrid grid;
+                const auto te = Clock::now();
+                const basalt::model::Result er = bytes.empty() ? basalt::model::Result{basalt::model::Status::Error, "cannot read the image " + words[i]}
+                                                               : session().encode_image(bytes.data(), bytes.size(), rows, rows_n, grid);
+                if (!er.ok()) { fail = er.message.empty() ? "image encoding failed" : er.message; break; }
+                if (basalt::core::diagnostics().decode_timing)
+                    basalt::log::info("basalt serve", "image %zu/%zu: grid %dx%d, %d rows, encoder %d ms",
+                                      i / 2 + 1, words.size() / 2, grid.nx, grid.ny, rows_n, ms_since(te));
+                std::FILE* fo = basalt::platform::open_file_utf8(words[i + 1], "wb");
+                const int we = errno;                           // the code from the failed open, before write_record/fclose touch it
+                const bool ok = fo && write_record(fo, rows, rows_n, grid);
+                if (fo) std::fclose(fo);
+                if (!ok) { fail = "cannot write " + words[i + 1] + (fo ? "" : " (errno " + std::to_string(we) + ")"); break; }
+                std::string handle;
+                if (retain) {
+                    Block block;
+                    block.n_rows = rows_n;
+                    block.grid = grid;
+                    const int64_t dims[3] = {rows_n, grid.nx, grid.ny};
+                    block.hash = fnv1a(dims, sizeof dims);
+                    block.hash = fnv1a(rows.data(), rows.size() * sizeof(float), block.hash);
+                    block.rows = std::make_shared<const std::vector<float>>(std::move(rows));
+                    handle = media_cache.put(std::move(block));
+                }
+                const std::string fit = grid.w > 0 && grid.h > 0 ? " fit=" + std::to_string(grid.w) + "x" + std::to_string(grid.h) : "";
+                replies.push_back("ENC OK " + std::to_string(rows_n) + " " + std::to_string(grid.nx) + " " + std::to_string(grid.ny) + " " +
+                                  std::to_string(ms_since(te)) + fit + (handle.empty() ? "" : " media=" + handle));
+            }
         }
     }
-    session().images_done();
     // the server raises the refusal to the client; the engine log keeps it beside the cache and KV lines that explain it
     if (!fail.empty()) basalt::log::info("basalt serve", "the %s could not be read: %s", video ? "video" : "image", fail.c_str());
     if (!fail.empty()) std::printf("ENC ERR %s\n", fail.c_str());

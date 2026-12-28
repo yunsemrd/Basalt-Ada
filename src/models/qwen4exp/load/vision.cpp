@@ -1,6 +1,7 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/models/qwen4exp/vision_geometry.hpp"
+#include "basalt/platform/memory.hpp"
 #include "context.hpp"
 #include "pin_plan.hpp"
 
@@ -219,7 +220,7 @@ int vision(Context& context) {
         std::string verr;
         basalt::vision::Mmproj mp;
         if (context.srcs->vision.empty()) verr = o.model + " has no vision/mmproj section";
-        if (!verr.empty() || !mp.open(context.srcs->vision, verr) || !vis_enc.stage(mp, true, verr) || !vis_enc.create(verr)) {
+        if (!verr.empty() || !mp.open(context.srcs->vision, verr) || !vis_enc.stage(mp, !o.vision_evict, verr) || !vis_enc.create(verr)) {
             basalt::log::error("basalt generate", "the image encoder: %s", verr.c_str());
             return 1;
         }
@@ -257,6 +258,12 @@ int vision(Context& context) {
             basalt::log::info("basalt serve", "image encoder staged: %.0f MiB of weights in %s memory, an image borrows up "
                               "to %.2f GiB of expert-cache slots while it is read (%.1f s)",
                               weights, memory, largest, seconds);
+        if (o.vision_evict) {
+            vis_enc.release_staging();
+            basalt::platform::release_free_heap();
+            basalt::platform::trim_working_set();
+            basalt::log::info("basalt serve", "[vision] evicted host weights (%.0f MiB)", weights);
+        }
     }
 
     float* d_parts = nullptr;

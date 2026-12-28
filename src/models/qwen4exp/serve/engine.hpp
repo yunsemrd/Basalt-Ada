@@ -396,6 +396,8 @@ private:
     int32_t vis_sel_off_ = 0;          ///< the rows vis_select has moved the table by (0: the identity rows)
     std::vector<VisImg> vis_head_imgs(int b, int64_t pos) const;
     void state_tp_vision_room() const;
+    bool vis_ensure_staged(std::string& e);
+    void vis_evict_host();
     bool vis_attach(int64_t tokens, std::string& e);
     void vis_detach();
     bool vis_encode(const std::vector<float>& patches, basalt::vision::Size sz, std::vector<float>& rows, std::string& e);

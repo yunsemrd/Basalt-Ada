@@ -82,6 +82,8 @@
 "                       for the encoder and give them back refilled\n"
 "  --vision-external    --serve takes images whose embeddings come from basalt-vision --model FILE\n"
 "                       (GENI requests)\n"
+"  --vision-evict       --serve with --vision: evict staged vision weights from host RAM after warmup\n"
+"                       and after each image/video encode, reloading unbuffered from disk on demand\n"
 "  --prompt-tight-staging  on a card short of expert staging room, try to keep a long prompt in chunks\n"
 "                       (one staging layer, or a layer's experts in slices) before decode windows:\n"
 "                       much faster reads, further from the reference\n"

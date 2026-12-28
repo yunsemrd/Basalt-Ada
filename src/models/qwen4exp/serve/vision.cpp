@@ -13,6 +13,7 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/models/qwen4exp/vision_geometry.hpp"
+#include "basalt/platform/memory.hpp"
 #include "image_refusal.hpp"
 #include "session.hpp"
 
@@ -289,16 +290,56 @@ void Engine::state_tp_vision_room() const {
                       tp.dev, free_b >> 20, bytes(geo.max_tokens) >> 20, geo.max_tokens, fit, side, side);
 }
 
+// With --vision-evict, reload vision/mmproj via unbuffered disk reads into reclaimable host memory so the OS file cache
+// is not inflated and the host copy returns to the OS immediately on eviction. Without it, keep the existing mapped/pinned path.
+bool Engine::vis_ensure_staged(std::string& e) {
+    if (vis_enc.staged()) return true;
+    basalt::vision::Mmproj mp;
+    const bool map_only = !o.vision_evict;
+    const bool pinned = !o.vision_evict;
+    if (!mp.open(model_file.range("vision/mmproj"), e, "qwen3vl_merger", map_only) ||
+        !vis_enc.stage(mp, pinned, e)) {
+        mp.release();
+        if (o.vision_evict) {
+            basalt::platform::release_free_heap();
+            basalt::platform::trim_working_set();
+        }
+        e = "the image encoder could not stage its weights: " + e;
+        return false;
+    }
+    mp.release();
+    return true;
+}
+
+void Engine::vis_evict_host() {
+    if (!o.vision_evict) return;
+    const bool was_staged = vis_enc.staged();
+    const double weights = (double) vis_enc.weights_bytes() / 1048576.0;
+    vis_enc.release_staging();
+    basalt::platform::release_free_heap();
+    basalt::platform::trim_working_set();
+    if (was_staged)
+        basalt::log::info("basalt serve", "[vision] evicted host weights (%.0f MiB)", weights);
+}
+
 // Outside tensor mode the encoder works in the last slots of the expert cache: the experts there are marked
 // missing meanwhile, and vis_detach gives each its expert back from RAM or the mapped experts file.
 bool Engine::vis_attach(int64_t tokens, std::string& e) {
     if (!o.vision_in_engine) { e = "this engine was started without --vision"; return false; }
+    struct FailEvictGuard {
+        Engine& self;
+        bool ok = false;
+        ~FailEvictGuard() {
+            if (!ok) self.vis_evict_host();
+        }
+    } fail_evict{*this};
     if (tp.active) {
-        if (vis_attached_tokens >= tokens) return true;
+        if (vis_attached_tokens >= tokens) { fail_evict.ok = true; return true; }
         if (vis_attached_tokens > 0) vis_detach();
         ba_join();
         if (!commit_settle(e) || !ver.wait_commit(e)) return false;
         const basalt::core::OnDevice on_vis(tp.dev);
+        if (!vis_ensure_staged(e)) return false;
         if (cudaDeviceSynchronize() != cudaSuccess) {
             e = std::string("device: ") + cudaGetErrorString(cudaGetLastError());
             return false;
@@ -320,23 +361,18 @@ bool Engine::vis_attach(int64_t tokens, std::string& e) {
         }
         vis_tp_buf = buf;
         vis_attached_tokens = tokens;
+        fail_evict.ok = true;
         return true;
     }
     if (pf_parts.empty()) { e = "the in-engine image encoder needs an expert cache"; return false; }
-    if (vis_attached_tokens >= tokens) return true;
+    if (vis_attached_tokens >= tokens) { fail_evict.ok = true; return true; }
     if (vis_attached_tokens > 0) vis_detach();
     ba_join();
     // the encoder runs on the main card: make it current for the whole borrow, refill and table upload (the caller's
     // thread may have been left on a stage's device).  The stage cards are touched only by the res_upload below.
     const basalt::core::OnDevice on_main(0);
-    // Load once per server, before borrowing any slots. A failed read or allocation leaves text serving intact.
-    if (!vis_enc.staged()) {
-        basalt::vision::Mmproj mp;
-        if (!mp.open(model_file.range("vision/mmproj"), e, "qwen3vl_merger", true) || !vis_enc.stage(mp, true, e)) {
-            e = "the image encoder could not stage its weights: " + e;
-            return false;
-        }
-    }
+    // Load once per server (or per encode with --vision-evict), before borrowing any slots. A failed read or allocation leaves text serving intact.
+    if (!vis_ensure_staged(e)) return false;
     if (!ver.wait_commit(e) || !finish_loan_return(true, e)) return false;
     apply_pending(true);
     if (!xq_drain()) { e = "an adaptive swap failed"; return false; }
@@ -418,6 +454,7 @@ bool Engine::vis_attach(int64_t tokens, std::string& e) {
         return false;
     }
     vis_attached_tokens = tokens;
+    fail_evict.ok = true;
     return true;
 }
 
@@ -496,6 +533,10 @@ Result Session::encode_patches(const std::vector<float>& patches, int w, int h, 
 }
 
 void Session::images_done() {
+    struct EvictGuard {
+        Engine& e;
+        ~EvictGuard() { e.vis_evict_host(); }
+    } evict_guard{e_};
     e_.vis_detach();
     e_.vis_kv_holds.clear();
 }

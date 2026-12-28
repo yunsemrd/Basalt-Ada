@@ -76,6 +76,9 @@ struct Options : CommonOptions {
     /// --release-vram-commit, Windows: decommit the eviction backing WDDM charges to the commit for every GPU allocation,
     /// once loaded and between requests (platform/vram_backing.hpp says what it risks).
     bool release_vram_commit = false;
+    /// --vision-evict (--serve with --vision): release staged vision weights from host RAM after warm-up and after each
+    /// image/video encode, reloading them with unbuffered disk reads on demand so text-only serving keeps zero vision RAM.
+    bool vision_evict = false;
     int64_t vram_segment_mib = model::flag_default::vram_segment_mib;
     /// Batched prompt processing in chunks of this many tokens (0 = the token path).
     int64_t prefill_chunk = 0;

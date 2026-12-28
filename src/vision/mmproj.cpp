@@ -11,10 +11,38 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <new>
 
 namespace basalt::vision {
 
 namespace {
+
+void* alloc_read_buf(size_t bytes, size_t align) {
+#if defined(_WIN32)
+    // VirtualAlloc is 64 KiB aligned (satisfies 4 KiB unbuffered I/O alignment) and returns commit charge on VirtualFree.
+    if (bytes >= platform::kReclaimableAllocThreshold) {
+        try {
+            return platform::alloc_reclaimable(bytes);
+        } catch (const std::bad_alloc&) {
+            return nullptr;
+        }
+    }
+#endif
+    return basalt::platform::alloc_aligned(bytes, align);
+}
+
+void free_read_buf(void* p, size_t bytes) {
+    if (p == nullptr) return;
+#if defined(_WIN32)
+    if (bytes >= platform::kReclaimableAllocThreshold) {
+        platform::free_reclaimable(p, bytes);
+        return;
+    }
+#else
+    (void) bytes;
+#endif
+    basalt::platform::free_aligned(p);
+}
 
 struct Cursor {
     const uint8_t* p;
@@ -100,10 +128,11 @@ Value read_value(Cursor& c, uint32_t t, int depth = 0) {
 }  // namespace
 
 void Mmproj::release() {
-    if (map_ && !mapped_) basalt::platform::free_aligned(map_);
+    if (map_ && !mapped_) free_read_buf(map_, alloc_size_);
     mapping_.reset();
     mapped_ = false;
     map_ = nullptr;
+    alloc_size_ = 0;
     tensors_.clear();
     converted_.clear();
 }
@@ -134,8 +163,11 @@ bool Mmproj::open(const core::FileRange& range, std::string& err, const char* pr
         constexpr size_t kAlign = 4096, kChunk = 16u << 20;
         const int dfd = platform::open_unbuffered(path);
         void* mem = nullptr;
-        if (dfd >= 0 && offset % kAlign == 0 && size_ <= SIZE_MAX - (kAlign - 1))
-            mem = basalt::platform::alloc_aligned((size_ + kAlign - 1) / kAlign * kAlign, kAlign);
+        size_t alloc_bytes = 0;
+        if (dfd >= 0 && offset % kAlign == 0 && size_ <= SIZE_MAX - (kAlign - 1)) {
+            alloc_bytes = (size_ + kAlign - 1) / kAlign * kAlign;
+            mem = alloc_read_buf(alloc_bytes, kAlign);
+        }
         if (mem != nullptr) {
             size_t got = 0;
             while (got < size_) {
@@ -144,8 +176,8 @@ bool Mmproj::open(const core::FileRange& range, std::string& err, const char* pr
                 if (r <= 0) break;
                 got += (size_t) r;
             }
-            if (got >= size_) { map_ = mem; mapped_ = false; }
-            else basalt::platform::free_aligned(mem);
+            if (got >= size_) { map_ = mem; mapped_ = false; alloc_size_ = alloc_bytes; }
+            else free_read_buf(mem, alloc_bytes);
         }
         if (dfd >= 0) platform::close_fd(dfd);
     }
