@@ -1,0 +1,68 @@
+name: Publish Basalt-Ada Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: 'Build workflow run ID containing basalt-qwen4-sm89-win64'
+        required: true
+        type: string
+      tag:
+        description: 'Release tag name'
+        required: true
+        type: string
+      title:
+        description: 'Release title'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download basalt.exe artifact
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p dist
+          gh run download "${{ inputs.run_id }}" -R "${{ github.repository }}" -n basalt-qwen4-sm89-win64 -D dist
+          ls -lh dist
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          SHA=$(sha256sum dist/basalt.exe | awk '{print $1}')
+          NOTES=$(cat <<EOF
+          Windows x64 \`sm_89\` (RTX 40 series / Ada Lovelace) build of \`basalt.exe\` (\`qwen4exp\`, CUDA 13.0.2).
+
+          ### Included Opt-In Low-RAM Features (all default OFF; normal profile unchanged)
+          - **Faz 1 (\`--vision-evict\`)** (\`54dd97e\`): Evicts staged vision/mmproj host weights after warm-up and after each media encode, reloading via unbuffered disk reads only on media requests.
+          - **Faz 2 (\`--low-ram\`)** (\`0cd6eb5\`):
+            - Guards \`ple_emb_host[2]\` allocation on \`ss.ple.table != nullptr\` (general fix) and releases temporary PLE/CPU-expert buffers after prefill.
+            - Shrinks prefill \`Stager\` ring \`32 -> 8\` and adaptive \`adapt_stage_\` slots \`32 -> 4\`.
+            - Serves cold \`token_embd.weight\` rows on demand via unbuffered disk reads + <=4 MiB LRU cache (CUDA-Graph safe via \`cudaLaunchHostFunc\`, keeping hot 8192 rows in VRAM).
+          - **Faz 3A (\`--no-cublas\`)** (\`ac498c4\`):
+            - Skips all \`cublasCreate\` / \`cublasLtCreate\` / warmup calls so \`cublas64_13.dll\` and \`cublasLt64_13.dll\` never load (~506 MB host RAM + ~62 MiB VRAM saved).
+            - Routes prefill BF16/FP16 GEMMs and vision BF16/FP32 GEMMs through generalized custom \`sm_89\` CUDA MMA & tiled kernels.
+
+          ### Usage Example (Ultra Low Host RAM Profile)
+          \`\`\`powershell
+          basalt.exe --serve --model <model.basalt> --vision dynamic --vision-evict --low-ram --no-cublas
+          \`\`\`
+
+          ### Checksum & Build
+          - \`basalt.exe\` SHA-256: \`${SHA}\`
+          - Actions Build: https://github.com/${{ github.repository }}/actions/runs/${{ inputs.run_id }}
+          EOF
+          )
+          if gh release view "${{ inputs.tag }}" -R "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "${{ inputs.tag }}" dist/basalt.exe -R "${{ github.repository }}" --clobber
+            gh release edit "${{ inputs.tag }}" -R "${{ github.repository }}" --title "${{ inputs.title }}" --notes "$NOTES"
+          else
+            gh release create "${{ inputs.tag }}" dist/basalt.exe -R "${{ github.repository }}" --target main --title "${{ inputs.title }}" --notes "$NOTES"
+          fi
