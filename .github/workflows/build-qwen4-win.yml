@@ -1,0 +1,53 @@
+name: Build Basalt-Ada (Qwen4 sm_89 Windows)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows:
+    runs-on: windows-2022
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Setup CUDA 13.0.2, MSVC and ccache
+        uses: ./.github/actions/toolchain
+        with:
+          cuda-version: "13.0.2"
+          cache-key: windows-2022-qwen4
+
+      - name: Configure (qwen4exp, sm_89)
+        run: >
+          cmake -S . -B build -G Ninja
+          -DCMAKE_BUILD_TYPE=Release
+          -DBUILD_TESTING=OFF
+          -DBASALT_MODELS=qwen4exp
+          -DBASALT_PYTHON_ENV=OFF
+          -DBASALT_CUDA_RUNPATH=OFF
+          -DCMAKE_CUDA_ARCHITECTURES=89
+          -DCMAKE_C_COMPILER_LAUNCHER=ccache
+          -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+          -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache
+
+      - name: Build basalt.exe
+        run: cmake --build build --target basalt -j "$(nproc)"
+
+      - name: Verify basalt.exe
+        run: ls -lh bin/basalt.exe
+
+      - name: Upload basalt.exe
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: basalt-qwen4-sm89-win64
+          path: bin/basalt.exe
+          if-no-files-found: error
+          retention-days: 14
