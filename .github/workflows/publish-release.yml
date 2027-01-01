@@ -39,6 +39,7 @@ jobs:
           SHA=$(sha256sum dist/basalt.exe | awk '{print $1}')
           NOTES=$(cat <<EOF
           Windows x64 \`sm_89\` (RTX 40 series / Ada Lovelace) build of \`basalt.exe\` (\`qwen4exp\`, CUDA 13.0.2).
+          Based on upstream \`KurrynDev13/Basalt-Ada\` **v0.12.0-ada.3** (\`f0a841c\`).
 
           ### Included Opt-In Low-RAM Features (all default OFF; normal profile unchanged)
           - **Faz 1 (\`--vision-evict\`)** (\`54dd97e\`): Evicts staged vision/mmproj host weights after warm-up and after each media encode, reloading via unbuffered disk reads only on media requests.
